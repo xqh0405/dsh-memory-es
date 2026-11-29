@@ -50,11 +50,22 @@ export interface MetaFilterOptions {
   /**
    * 阶段 13：时间点回看。只返回「该时间点之前创建」的记忆。
    *
-   * 这是**近似**的 as-of：ES 里没有版本历史，所以它回答的是「那时已经存在的条目」，
-   * 不是「那条目当时的旧版本」。已 supersede/expire 的条目仍按 active 过滤掉。
-   * 语义写清楚比假装能版本回放更重要。
+   * 单用它是**近似**的 as-of：回答「那时已经存在的条目」，但已 supersede/expire 的条目
+   * 仍会被 status 过滤掉。要回答「那时相信什么」，同时传 `historical: true`。
    */
   asOf?: Date | null
+  /**
+   * 时间点回看升级成「当时有效」：与 `asOf` 搭配使用。
+   *
+   * 打开后两件事变了：
+   *  · 不再用「现在有没有 `superseded_by`」兜底——当时有效、之后被取代的条目必须能查到；
+   *  · `expires_at` / `valid_until` 与 **asOf 时刻**比较，而不是与现在比较。
+   *
+   * 这个能力是阶段 39 补上 `valid_until` 之后才成立的：supersede / expire 会把失效时刻
+   * 写进 `valid_until`，所以「T 时刻是否有效」可以用 `valid_until > T` 判，不需要版本历史。
+   * 调用方同时要把 status 放开成三态，否则 status=active 会把当时的有效条目挡在外面。
+   */
+  historical?: boolean
   /**
    * as_of 过滤用的时间字段，缺省 `created_at`。
    *
@@ -131,17 +142,22 @@ function pushValueFilter(filters: EsFilter[], field: string, value: FilterValue 
  */
 export function freshOnlyFilters(
   now: Date,
-  options: { excludeExpired?: boolean; includeAll?: boolean } = {},
+  options: { excludeExpired?: boolean; includeAll?: boolean; historical?: boolean } = {},
 ): EsFilter[] {
   // 排障模式：status 已经限定在允许的状态集合里，这里不再兜底挡
   if (options.includeAll === true) return []
-  const filters: EsFilter[] = [
-    // 用 `must_not exists` 而不是 `term: null`：字段缺失与字段为 null 是两回事，
-    // 前者才是「没有值」的稳妥判据。
-    { bool: { must_not: [{ exists: { field: 'superseded_by' } }] } },
-    // 不存在的 expires_at 不会被 range 匹配，所以 must_not range 天然保留它们
-    { bool: { must_not: [{ range: { expires_at: { lt: now.toISOString() } } }] } },
-  ]
+  const filters: EsFilter[] = []
+  // historical（as_of 回看）：不能用「现在有没有 superseded_by」判断——
+  // 当时有效、之后被取代的条目必须能查到。失效点由 valid_until 与 as_of 比较决定。
+  if (options.historical !== true) {
+    filters.push(
+      // 用 `must_not exists` 而不是 `term: null`：字段缺失与字段为 null 是两回事，
+      // 前者才是「没有值」的稳妥判据。
+      { bool: { must_not: [{ exists: { field: 'superseded_by' } }] } },
+    )
+  }
+  // 不存在的 expires_at 不会被 range 匹配，所以 must_not range 天然保留它们
+  filters.push({ bool: { must_not: [{ range: { expires_at: { lt: now.toISOString() } } }] } })
   // 阶段 39：`valid_until < now` 的条目（已撤销/过期）默认不进了。
   // 同样靠「不存在的字段不会被 range 匹配」保留老数据。
   if (options.excludeExpired !== false) {
@@ -181,8 +197,16 @@ export function buildFilters(options: MetaFilterOptions = {}): EsFilter[] {
     const gte = new Date(now.getTime() - options.updatedWithinDays * 86_400_000).toISOString()
     filters.push({ range: { updated_at: { gte } } })
   }
-  // 时效过滤放最后：语义上它们是「兜底排除」，与业务维度（status/type/domain/时间窗）分开
-  filters.push(...freshOnlyFilters(now, { excludeExpired: options.excludeExpired, includeAll: options.includeInvalid }))
+  // 时效过滤放最后：语义上它们是「兜底排除」，与业务维度（status/type/domain/时间窗）分开。
+  // historical 模式的时间基准换成 as_of 时刻：回答「那时是否有效」，而不是「现在是否有效」。
+  const freshnessAt = options.historical === true && options.asOf instanceof Date ? options.asOf : now
+  filters.push(
+    ...freshOnlyFilters(freshnessAt, {
+      excludeExpired: options.excludeExpired,
+      includeAll: options.includeInvalid,
+      historical: options.historical,
+    }),
+  )
   return filters
 }
 

@@ -905,6 +905,61 @@ describe('召回质量开关（2026-11-02，默认关）', () => {
 })
 
 describe('阶段 13：as_of 入参', () => {
+  test('as_of 回看：状态放开成三态，失效点按 as_of 时刻判（不是按现在）', async () => {
+    const h = await harness({
+      personal_memory_xqh: { bm25: [hit('m1', 5, { content: '一条事实' })], knn: [] },
+    })
+    try {
+      await searchMemories(h.deps(), {
+        query: 'q',
+        scope: 'personal',
+        as_of: '2026-10-01T00:00:00.000Z',
+      })
+      const body = JSON.stringify(h.bodyOf('personal_memory_xqh', 'bm25'))
+      // 只认 active 就答错：当时有效、之后被取代的条目现在 status 已是 superseded
+      assert.match(body, /"terms":\{"status":\["active","superseded","expired"\]\}/)
+      // 失效点与 as_of 比较；用 now 会把「当时还没失效」的也算成失效
+      assert.match(body, /"valid_until":\{"lt":"2026-10-01T00:00:00.000Z"\}/)
+      // 不能用「现在有没有 superseded_by」兜底
+      assert.doesNotMatch(body, /superseded_by/)
+    } finally {
+      await h.fake.close()
+    }
+  })
+
+  test('as_of 放开状态时仍不含 pending / quarantine（待审草稿不是「当时的事实」）', async () => {
+    const h = await harness({
+      personal_memory_xqh: { bm25: [hit('m1', 5, { content: '一条事实' })], knn: [] },
+    })
+    try {
+      await searchMemories(h.deps(), {
+        query: 'q',
+        scope: 'personal',
+        as_of: '2026-10-01T00:00:00.000Z',
+      })
+      const body = JSON.stringify(h.bodyOf('personal_memory_xqh', 'bm25'))
+      // 放开到三态是为了「当时有效、之后被取代」，不是把隔离/待审也放进来
+      assert.doesNotMatch(body, /"pending"/)
+      assert.doesNotMatch(body, /"quarantine"/)
+    } finally {
+      await h.fake.close()
+    }
+  })
+
+  test('默认检索只认 active：pending 草稿不进结果', async () => {
+    const h = await harness({
+      personal_memory_xqh: { bm25: [hit('m1', 5, { content: '一条事实' })], knn: [] },
+    })
+    try {
+      await searchMemories(h.deps(), { query: 'q', scope: 'personal' })
+      const body = JSON.stringify(h.bodyOf('personal_memory_xqh', 'bm25'))
+      assert.match(body, /"status":"active"/)
+      assert.doesNotMatch(body, /"pending"/)
+    } finally {
+      await h.fake.close()
+    }
+  })
+
   test('非法日期直接报错（静默回落会让时间点回看骗人）', async () => {
     const h = await harness({})
     try {
@@ -1125,6 +1180,42 @@ describe('阶段 39：includeExpired 是排障模式（真机踩过的坑）', (
       // 只放开 valid_until 是不够的：supersede 同时也改了 status，旧条会被 status 挡掉
       assert.match(body, /"terms":\{"status":\["active","superseded","expired"\]\}/)
       assert.doesNotMatch(body, /superseded_by/, '排障模式不该再用 superseded_by 兜底过滤')
+    } finally {
+      await h.fake.close()
+    }
+  })
+})
+
+describe('结果是否被 limit 截断（只给结构化字段，不进正文）', () => {
+  const three = {
+    [PERSONAL_INDEX]: {
+      bm25: [hit('p1', 3), hit('p2', 2.5), hit('p3', 2)],
+      knn: [hit('p1', 0.9), hit('p2', 0.8), hit('p3', 0.7)],
+    },
+  }
+
+  test('用满 limit → truncated=true；放宽 limit → false', async () => {
+    const h = await harness(three)
+    try {
+      const cut = await searchMemories(h.deps(), { query: 'q', scope: 'personal', limit: 2 })
+      assert.equal(cut.hits.length, 2)
+      assert.equal(cut.truncated, true, '返回条数用满上限时必须标出来')
+      // 检索段裁剪是正常设计，正文不提示（否则每轮都是噪声）
+      assert.doesNotMatch(cut.text, /截断|还有更多/)
+
+      const roomy = await searchMemories(h.deps(), { query: 'q', scope: 'personal', limit: 5 })
+      assert.equal(roomy.truncated, false, '没被截断就不该标')
+    } finally {
+      await h.fake.close()
+    }
+  })
+
+  test('空结果也是 false（不是「被截断」）', async () => {
+    const h = await harness({})
+    try {
+      const empty = await searchMemories(h.deps(), { query: 'q', scope: 'personal' })
+      assert.equal(empty.note, 'no_match')
+      assert.equal(empty.truncated, false)
     } finally {
       await h.fake.close()
     }

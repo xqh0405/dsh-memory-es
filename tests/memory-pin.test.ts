@@ -376,6 +376,7 @@ describe('阶段 37：常驻段写入侧硬预算', () => {
         pinned: true,
       })
       assert.equal(result.status, 'rejected')
+      assert.equal(result.reason_code, 'pinned_budget', '机读原因码要能区分「预算拒绝」')
       assert.match(result.text, /常驻段已占 1000\/800/)
       assert.ok(result.try_instead?.includes('memory_update_status'), '要给腾空间的下一步')
       assert.equal(captured.writes.length, 0, '被拒的写入必须是零写入')

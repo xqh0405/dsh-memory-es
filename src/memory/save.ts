@@ -98,6 +98,15 @@ export interface SaveInput {
   pinned?: boolean
 }
 
+/**
+ * 写回执的稳定原因码。
+ *
+ *  · duplicate     —— 归一化正文哈希相同（或并发写入被合并），没有重复写入
+ *  · quarantine    —— 命中准入屏障（凭据 / 原样回灌），已写隔离态，不进检索
+ *  · pinned_budget —— 常驻段放不下，本条没有写入
+ */
+export type SaveReasonCode = 'duplicate' | 'quarantine' | 'pinned_budget'
+
 export interface SaveResult {
   /**
    * 阶段 23：三态回执。给模型一个不用自己拼的结论——
@@ -114,6 +123,13 @@ export interface SaveResult {
   quarantined: boolean
   /** 隔离原因（给人看）；未隔离时缺省 */
   reason?: string
+  /**
+   * 稳定原因码（机读）：面板与评测按它统计「哪种拒绝最多」，不要解析 `reason` 的自由文本。
+   *
+   * 为什么单独给：`status` 只有三态，「哈希去重」与「常驻预算拒绝」都是 merged / rejected
+   * 之一，光看状态分不出原因；`reason` 的文案会随说明变，拿它做统计一改文案就失效。
+   */
+  reason_code?: SaveReasonCode
   /** 近似去重提示：库里已有内容相近的条目（cos ≥ 阈值），**没有阻塞写入** */
   similar_to?: string[]
   /**
@@ -658,6 +674,7 @@ export async function saveMemory(deps: SaveDeps, input: SaveInput): Promise<Save
       deduped: true,
       degraded: false,
       quarantined: false,
+      reason_code: 'duplicate',
       ...(pinnedUpgraded
         ? {}
         : {
@@ -720,6 +737,7 @@ export async function saveMemory(deps: SaveDeps, input: SaveInput): Promise<Save
       degraded: false,
       quarantined: true,
       reason: admission.reason,
+      reason_code: 'quarantine',
       // 阶段 37：给「下一步怎么做」，而不是只报一个状态
       try_instead:
         `命中准入规则（${admission.reason ?? '未给原因'}）。放行方式：在面板「记忆库」恢复该条，`
@@ -748,6 +766,7 @@ export async function saveMemory(deps: SaveDeps, input: SaveInput): Promise<Save
         degraded: false,
         quarantined: false,
         reason: `常驻段已满（${verdict.used}/${verdict.max} 字符）`,
+        reason_code: 'pinned_budget',
         try_instead: 'memory_update_status(action=unpin, memory_id=…) 先腾空间，或这次不置顶（pinned=false）。',
         text: pinnedFullText(verdict),
       }
@@ -809,6 +828,7 @@ export async function saveMemory(deps: SaveDeps, input: SaveInput): Promise<Save
       deduped: true,
       degraded,
       quarantined: false,
+      reason_code: 'duplicate',
       try_instead:
         `要看原文用 memory_get(memory_ids=[${mergedInto}])；要修正内容请先 save 新内容，`
         + `再 memory_update_status(supersede, memory_id=${mergedInto}, replacement_memory_id=<新 id>)。`,
@@ -942,6 +962,7 @@ export function defineSaveTool(deps: SaveDeps) {
           degraded: { type: 'boolean', required: true },
           quarantined: { type: 'boolean', required: true },
           reason: { type: 'string' },
+          reason_code: { type: 'string', enum: ['duplicate', 'quarantine', 'pinned_budget'] },
           similar_to: { type: 'array', items: { type: 'string' } },
           try_instead: { type: 'string' },
           text: { type: 'string', required: true },

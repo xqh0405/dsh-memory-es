@@ -546,3 +546,42 @@ export function shouldSkipRepeatInjection(assembleSeq: number, turnOnce: boolean
   // seq <= 1 是本轮首次（或调用方还没准备好 seq），一律照常注入
   return assembleSeq > 1
 }
+
+/** 按模型覆盖注入预算的一条规则（配置里是表，避免程序猜「哪个模型算弱」） */
+export interface ModelBudgetRule {
+  /** 模型 id：精确匹配优先，否则按前缀匹配（`deepseek` 能命中 `deepseek-flash`） */
+  model: string
+  maxItems?: number
+  maxChars?: number
+}
+
+/**
+ * 按 reader 模型解析注入预算：注入预算是 reader 模型的函数，不是全局一个数。
+ *
+ * 外部实证（arXiv 2611.26361）：弱模型给全量上下文反而更差（199 条 51.2% vs 约 29 条 55.4%），
+ * 强模型才随条数单调涨。所以预算按模型分档；但「哪个模型算弱」不能由程序猜，只能显式配。
+ *
+ * 匹配规则（确定、可预测，不用正则）：精确相等优先 → 否则按前缀取最长命中 → 都没命中用默认。
+ *
+ * @param table 配置表；空表直接返回默认（等于没开这个能力）
+ */
+export function resolveModelBudget(
+  modelId: string | undefined,
+  table: readonly ModelBudgetRule[] | undefined,
+  fallback: { maxItems: number; maxChars: number },
+): { maxItems: number; maxChars: number; matched?: string } {
+  if (modelId === undefined || modelId === '' || table === undefined || table.length === 0) {
+    return { ...fallback }
+  }
+  const exact = table.find((rule) => rule.model === modelId)
+  const hit = exact ?? [...table]
+    .filter((rule) => rule.model !== '' && modelId.startsWith(rule.model))
+    .sort((a, b) => b.model.length - a.model.length)[0]
+  if (hit === undefined) return { ...fallback }
+  // 0 = 该字段未覆盖（配置层约定，见 config.ts 的 modelBudgets）
+  return {
+    maxItems: hit.maxItems !== undefined && hit.maxItems > 0 ? hit.maxItems : fallback.maxItems,
+    maxChars: hit.maxChars !== undefined && hit.maxChars > 0 ? hit.maxChars : fallback.maxChars,
+    matched: hit.model,
+  }
+}

@@ -174,12 +174,38 @@ describe('apply', () => {
     assert.equal(harness.sections.length, 5, '记忆 / 纪律 / 人格 / 心情 / 表情包 各一次 effect')
     assert.equal(
       harness.disposers.length,
-      25,
-      '十二个工具 + 五个提示段（含阶段 14 的纪律段）+ 人格缓存刷新 + 每日回顾 + 每日提炼 + 自更新 + 四个事件监听（心情 / 工具结果 / 影子召回 / 自动召回注入），都走 ctx.effect',
+      24,
+      '十二个工具 + 五个提示段（含阶段 14 的纪律段）+ 人格缓存刷新 + 每日回顾 + 每日提炼 + 四个事件监听（心情 / 工具结果 / 影子召回 / 自动召回注入）。'
+        + '自更新默认关（2026-11-28 审计），所以这里不再算它——下面单独钉住开启时 +1',
     )
     for (const dispose of harness.disposers) dispose()
     assert.equal(harness.registered.length, 0)
     assert.equal(harness.sections.length, 0)
+  })
+
+  test('update.enabled=true 时多注册一个自更新 effect（默认关）', () => {
+    const es = { url: 'http://127.0.0.1:1', caCertPath: '', requestTimeoutMs: 1000 }
+    const off = fakeCtx()
+    apply(off.ctx as never, baseConfig({ es }))
+    const on = fakeCtx()
+    // update 是整块对象，Partial 只到顶层：这里给全字段，免得 typecheck 单测配置时报缺字段
+    apply(on.ctx as never, baseConfig({
+      es,
+      update: {
+        enabled: true,
+        at: '06:00',
+        timeZone: 'Asia/Shanghai',
+        repo: 'xqh0405/dsh-memory-es',
+        restartDelayMs: 60_000,
+        migrate: false,
+        dir: '',
+      },
+    }))
+    assert.equal(
+      on.disposers.length,
+      off.disposers.length + 1,
+      '自更新是 opt-in：默认不该有这条 effect，显式打开才注册',
+    )
   })
 
   // 2026-11-04 巡检教训：积压 158 条 pending 没人消费的根因就是「钩子只挂在一条路上」。

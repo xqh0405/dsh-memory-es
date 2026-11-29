@@ -15,7 +15,7 @@
  */
 import { appendFileSync, closeSync, copyFileSync, createReadStream, existsSync, mkdirSync, openSync, readFileSync, readdirSync, readSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { basename, dirname, extname, join } from 'node:path'
+import { basename, dirname, extname, join, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { cliAvailable, runCli, summarize } from './cliRunner.js'
 import { createReadClient } from './es.js'
@@ -320,6 +320,41 @@ function admitRequest(ctx, req) {
   } catch {
     return 401
   }
+}
+
+/**
+ * 免登录只允许「精确的素材路径 + GET」。
+ *
+ * 2026-11-28 审计修复：原来用 `req.url.includes('/skin-asset')` 判断，
+ * 而 req.url 含查询串 —— `GET /memory-es/api/memories?x=/skin-asset` 能整段跳过
+ * admitRequest（实测无凭据拿回真实数据、POST 打到业务层），等于记忆库对外裸奔。
+ * 现在按 handle() 同一套规则解析 pathname 再比，且只放行 GET。
+ */
+function isPublicAssetRequest(rawUrl, method) {
+  if ((method ?? 'GET').toUpperCase() !== 'GET') return false
+  let pathname
+  try {
+    pathname = new URL(rawUrl ?? '/', 'http://localhost').pathname
+  } catch {
+    return false
+  }
+  const rel = pathname.startsWith(ROUTE) ? pathname.slice(ROUTE.length) || '/' : pathname
+  return rel === '/skin-asset'
+}
+
+/**
+ * 解析导出目录并校验它仍在镜像目录内；越界返回 null。
+ *
+ * 2026-11-28 审计修复：原来用 `dir.startsWith(MIRROR_DIR + '/')` 比对字符串，
+ * `${MIRROR_DIR}/../../任意目录` 能通过。先 resolve 成绝对路径再比，
+ * `..` 与重复分隔符都骗不过去；输出名仍由调用方 basename 处理。
+ */
+function resolveExportDir(requested) {
+  const mirrorRoot = resolve(MIRROR_DIR)
+  const raw = typeof requested === 'string' ? requested.trim() : ''
+  const dir = raw === '' ? mirrorRoot : resolve(raw)
+  if (dir !== mirrorRoot && !dir.startsWith(mirrorRoot + sep)) return null
+  return dir
 }
 
 /**
@@ -1329,7 +1364,9 @@ async function handleMemories(ctx, res, url) {
   const domains = params.getAll('domain').flatMap((value) => value.split(',')).map((v) => v.trim()).filter(Boolean)
   const types = params.getAll('type').flatMap((value) => value.split(',')).map((v) => v.trim()).filter(Boolean)
   const status = (params.get('status') ?? 'active').trim()
-  const includePending = params.get('includePending') === '1'
+  // 2026-11-28 审计：`includePending=1` 原来对所有人生效，等于绕过上面那道门。
+  // canAdmin 在下面几行才算，这里先用同一个判据（identity.teamWrite）。
+  const includePending = canReviewTeam(config.identity) && params.get('includePending') === '1'
 
   // 管理员可以看**别人**的个人库（mem_admin 的 personal_memory_* 通配读）；
   // 普通账号传了 user 也不生效，永远只看自己。
@@ -1517,6 +1554,14 @@ async function handleDeleteMemory(ctx, res, req) {
   const configRow = findEntryRow(ctx)
   if (!configRow.ok) return json(res, 503, { ok: false, error: configRow.error })
   const config = configRow.value
+  // 2026-11-28 审计：团队删除原来只靠「部署身份有没有 delete 权限」，
+  // teamWrite=true 的实例上任何会话都能删团队记忆。按维护接口同口径收口。
+  if (scope === 'team' && !canReviewTeam(config.identity)) {
+    return json(res, 403, {
+      ok: false,
+      error: '删除团队记忆需要团队管理员（判据：identity.teamWrite=true，或配 consolidator 凭据）',
+    })
+  }
   const names = indexNames(config)
   const client = createReadClient(() => resolveClientConfig(ctx))
   const target = scope === 'team' ? names.team : names.personal
@@ -1971,6 +2016,9 @@ async function handleUpdateCheck(ctx, res) {
  * 由容器/服务管理器拉起新代码——这一点和每天 06:00 的自动更新完全一样。
  */
 async function handleUpdateRun(ctx, res) {
+  // 2026-11-28 审计：这条原来没有管理员门，任何能打开面板的会话都能让宿主
+  // 装新版本并重启（别的维护接口都有 requireAdmin，唯独它漏了）。
+  if (!requireAdmin(ctx, res)) return
   const runtime = await loadUpdateRuntime()
   const deps = runtime !== null && typeof runtime.getUpdateDeps === 'function' ? runtime.getUpdateDeps() : null
   if (deps === null) return json(res, 503, { ok: false, error: '这台实例没有开启自更新（update.enabled=false）' })
@@ -2606,6 +2654,9 @@ async function handlePersonalAudit(ctx, res, url) {
 }
 
 async function handlePending(ctx, res, url) {
+  // 2026-11-28 审计：这里是团队库待裁决内容的全文，原来没有门——
+  // 任何能打开面板的会话都能读到未审核候选（含冲突正文）。
+  if (!requireAdmin(ctx, res)) return
   const configRow = findEntryRow(ctx)
   if (!configRow.ok) return json(res, 503, { ok: false, error: configRow.error })
   const config = configRow.value
@@ -2980,20 +3031,29 @@ async function handleConfigGet(ctx, res) {
           isDefault: missing,
         }
       }),
-      readonly: {
-        entryLabel: configRow.label ?? '',
-        personalIndex: `${value.index.personalPrefix}${value.identity.userId}`,
-        teamIndex: value.index.team,
-        auditIndex: AUDIT_INDEX,
-        userId: value.identity.userId,
-        // 连接目标只读展示：改它请编辑 profile 的 cordis.patch.yml 并重启（见 EDITABLE 的注释）
-        es: `${value.es.url}（CA：${value.es.caCertPath || '系统信任库'}）`,
-        reader: value.identity.readUsername,
-        writer: value.identity.writerUsername,
-        consolidator: value.identity.consolidatorUsername,
-        consolidatorConfigured: Boolean(value.identity.consolidatorPassword),
-        embedding: `${value.embedding.model} @ ${value.embedding.url} (${value.embedding.dims}d)`,
-      },
+      // 2026-11-28 审计：只读区原来对**所有会话**下发 ES/embedding 地址、CA 绝对路径
+      // 与三个角色用户名——那是爆破与横向的起点，而且面板本来只把这一块显示给管理员。
+      // 非管理员只给标签，连接细节按 canAdmin 裁剪。
+      readonly: canReviewTeam(value.identity)
+        ? {
+            entryLabel: configRow.label ?? '',
+            personalIndex: `${value.index.personalPrefix}${value.identity.userId}`,
+            teamIndex: value.index.team,
+            auditIndex: AUDIT_INDEX,
+            userId: value.identity.userId,
+            // 连接目标只读展示：改它请编辑 profile 的 cordis.patch.yml 并重启（见 EDITABLE 的注释）
+            es: `${value.es.url}（CA：${value.es.caCertPath || '系统信任库'}）`,
+            reader: value.identity.readUsername,
+            writer: value.identity.writerUsername,
+            consolidator: value.identity.consolidatorUsername,
+            consolidatorConfigured: Boolean(value.identity.consolidatorPassword),
+            embedding: `${value.embedding.model} @ ${value.embedding.url} (${value.embedding.dims}d)`,
+          }
+        : {
+            entryLabel: configRow.label ?? '',
+            userId: value.identity.userId,
+            adminOnlyNote: '连接与身份细节仅管理员可见',
+          },
     },
   })
 }
@@ -4485,8 +4545,8 @@ async function handleExport(ctx, res, req) {
   // dir 会原样传给 CLI 的 --export，必须限制在镜像目录内：
   // 否则管理员（或拿到管理员会话的人）能把 Markdown 写到容器里任意可写路径。
   const requested = typeof body.value?.dir === 'string' ? body.value.dir.trim() : ''
-  const dir = requested === '' ? MIRROR_DIR : requested
-  if (dir !== MIRROR_DIR && !dir.startsWith(`${MIRROR_DIR}/`)) {
+  const dir = resolveExportDir(requested)
+  if (dir === null) {
     return json(res, 400, { ok: false, error: `导出目录必须位于 ${MIRROR_DIR} 下` })
   }
   if (!cliAvailable()) {
@@ -4902,7 +4962,9 @@ export function apply(ctx) {
         // 星图素材（背景立绘 / 背景视频）免登录：它是随包发布的纯视觉资源，
         // 不含任何记忆内容；而 <img>/<video> 的请求一旦因 cookie 状态被 401，
         // 表现为"背景整片空白"，排查成本极高（2026-11-18 已踩过一次）。
-        if ((req.url ?? '').includes('/skin-asset')) return handle(ctx, req, res)
+        // ⚠️ 判据必须走 isPublicAssetRequest（解析 pathname + 只认 GET）：
+        // 用原始 URL 子串会被 `?x=/skin-asset` 绕过（2026-11-28 审计 blocker）。
+        if (isPublicAssetRequest(req.url, req.method)) return handle(ctx, req, res)
         // 鉴权必须在任何业务分支之前：漏一次就等于整个记忆库对外开放
         const rejection = admitRequest(ctx, req)
         if (rejection !== null) {
@@ -4928,6 +4990,8 @@ export function apply(ctx) {
 // 纯函数导出给测试用（不改变运行行为）：口径、配置合并、行匹配最容易悄悄错的地方
 export {
   admitRequest,
+  isPublicAssetRequest,
+  resolveExportDir,
   // 顶层路由器：2026-11-11 审查 #32 之前**从未被测**。它的 405 守卫夹在路由表中间，
   // 语义是「非 GET 一律 405」，所以任何 POST 路由只要排到它后面就会被吞成 405
   // （identity/review 踩过）。导出它，测试才能直接验证「方法过滤 / 404 / POST 能穿过去」。

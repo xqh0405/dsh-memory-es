@@ -27,6 +27,9 @@ describe('detectSecret：凭据形态', () => {
     ['赋值式口令（英文冒号）', '数据库 password: Passw0rd123!'],
     ['赋值式口令（中文冒号）', '生产库的口令：Kx8vN2mQ'],
     ['赋值式口令（中文"是"）', '这台机器的密码是 Abcd1234ef'],
+    // 2026-11-23：凭据词与分隔符之间有内容（「密码…重置为 X」「密码已改为 X」）
+    ['赋值式口令（中间隔内容）', '超管密码于 2026-11-08 重置为 Zx7Kq2mN9pR4tY6w'],
+    ['赋值式口令（已改为）', '数据库密码已改为 S3cretPass'],
     ['环境变量形态', 'ELASTIC_PASSWORD=Zxcv1234'],
     ['token 赋值', 'NACOS token: a1b2c3d4e5f6g7h8'],
     ['私钥块', '-----BEGIN RSA PRIVATE KEY-----\nMIIEow...\n-----END RSA PRIVATE KEY-----'],

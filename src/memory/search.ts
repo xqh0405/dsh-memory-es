@@ -351,7 +351,7 @@ export interface SearchDeps {
    */
   recallCache?: RecallCache | null
   /**
-   * 本地网关重排（docs/本地模型扩展.md 阶段 B）。缺省 = 完全跳过。
+   * 本地网关重排（internal/本地模型扩展.md 阶段 B）。缺省 = 完全跳过。
    *
    * **只由显式检索路径传**：注入/影子的总预算是 500ms，而重排读超时默认 600ms，
    * 两条叠在一起只会让「注入」先超时、白烧一次重排。等拿到评测数字再决定要不要放进去。
@@ -406,6 +406,14 @@ export interface SearchResult {
   degraded: boolean
   /** true = 用了团队库的兜底时间窗（模型可据此知道自己没给收窄条件） */
   filtered: boolean
+  /**
+   * true = 本次返回条数用满了 `limit`，**可能还有更多没返回**。
+   *
+   * 只给结构化字段、**不进正文**：检索段的裁剪是正常设计，每轮都提示只会变成噪声
+   * （阶段 37 已定过这条），但面板/评测需要它才能区分「全量召回」与「截断召回」——
+   * 否则 R@5 这类指标会把「还有更多」当成「只有这些」。
+   */
+  truncated: boolean
   /**
    * 阶段 13：传了 as_of 时回显生效的时间点（ISO）；没传则缺省。
    *
@@ -479,9 +487,16 @@ function buildMeta(
   //    并跳过 superseded_by / expires_at / valid_until 全部兜底过滤；
   //  · retrieval.excludeExpired=false —— **全局回滚**：只关 valid_until 这一条，回到旧行为。
   const includeInvalid = input.includeExpired === true
+  const asOf = parseAsOf(input.as_of)
+  // as_of 时间点回看：回答「那时相信什么」。两处一起放开，缺一个就答错：
+  //  · status 不能只认 active —— 当时有效、之后被取代的条目现在 status 已是 superseded；
+  //  · 失效点交给 valid_until 与 as_of 比较（阶段 39 补的字段），而不是与现在比较。
+  // includeExpired=true 是排障模式（跳过全部兜底过滤）；两者同时给时按排障处理。
+  const historical = asOf !== undefined && !includeInvalid
   const meta: MetaFilterOptions = {
-    status: includeInvalid ? ['active', 'superseded', 'expired'] : 'active',
+    status: includeInvalid || historical ? ['active', 'superseded', 'expired'] : 'active',
     ...(includeInvalid ? { includeInvalid: true } : {}),
+    ...(historical ? { historical: true } : {}),
     ...(!includeInvalid && retrieval?.excludeExpired === false ? { excludeExpired: false } : {}),
     memory_type: input.memory_type,
     excludeMemoryTypes: excludedTypes.length > 0 ? [...excludedTypes] : undefined,
@@ -491,7 +506,6 @@ function buildMeta(
   if (input.time_range !== undefined && input.time_range.trim() !== '') {
     meta.updatedWithinDays = parseTimeRangeDays(input.time_range)
   }
-  const asOf = parseAsOf(input.as_of)
   if (asOf !== undefined) meta.asOf = asOf
   const narrowed = Boolean(
     (input.memory_type && input.memory_type.length > 0) ||
@@ -800,6 +814,7 @@ export async function searchMemories(deps: SearchDeps, input: SearchInput): Prom
       note: 'no_match',
       degraded,
       filtered,
+      truncated: false,
       ...(asOf === undefined ? {} : { as_of: asOf.toISOString() }),
       text: '没有找到相关记忆。',
     }
@@ -864,6 +879,7 @@ export async function searchMemories(deps: SearchDeps, input: SearchInput): Prom
       note: 'no_match',
       degraded,
       filtered,
+      truncated: false,
       ...(asOf === undefined ? {} : { as_of: asOf.toISOString() }),
       text: '没有找到足够相关的记忆（候选区分度不足，已按配置拒答）。可以换个说法、加 domain / memory_type 收窄再试。',
     }
@@ -970,6 +986,7 @@ export async function searchMemories(deps: SearchDeps, input: SearchInput): Prom
       note: 'low_confidence',
       degraded,
       filtered,
+      truncated: hits.length >= limit,
       ...(asOf === undefined ? {} : { as_of: asOf.toISOString() }),
       text: `${LOW_CONFIDENCE_HINT}\n${renderText(hits)}${degradedHint}${explainText}`,
     }
@@ -990,6 +1007,7 @@ export async function searchMemories(deps: SearchDeps, input: SearchInput): Prom
     note: 'ok',
     degraded,
     filtered,
+    truncated: hits.length >= limit,
     ...(asOf === undefined ? {} : { as_of: asOf.toISOString() }),
     text: `${renderText(hits)}${degradedHint}${explainText}`,
   }
@@ -1075,7 +1093,10 @@ export function defineSearchTool(deps: SearchDeps) {
       as_of: {
         type: 'string',
         description:
-          '阶段 13 时间点回看：只返回该时间点之前创建的记忆（ISO 8601，如 2026-10-01 或 2026-10-01T12:00:00Z；只写日期时按 Asia/Shanghai 当天 00:00 解释）。近似语义——看到的是条目现在的内容，不是当时的旧版本。',
+          '时间点回看：回答「那个时间点相信什么」（ISO 8601，如 2026-10-01 或 2026-10-01T12:00:00Z；'
+          + '只写日期时按 Asia/Shanghai 当天 00:00 解释）。三项一起生效：只含该时刻之前创建的；'
+          + '该时刻已失效（之后才被取代/过期）的不出现；**当时有效、之后被取代的能查到**。'
+          + '正文是条目现在的内容，不是当时的旧版本。',
       },
       detail: {
         type: 'string',
@@ -1143,6 +1164,7 @@ export function defineSearchTool(deps: SearchDeps) {
           as_of: { type: 'string' },
           degraded: { type: 'boolean', required: true },
           filtered: { type: 'boolean', required: true },
+          truncated: { type: 'boolean', required: true },
           text: { type: 'string', required: true },
         },
       },

@@ -213,3 +213,19 @@ test('fetchWithNetworkRetry：HTTP 非 2xx 不重试（限流重试只会打更�
   assert.equal(response.status, 403)
   assert.equal(calls, 1, '拿到响应就不重试，由调用方按 status 处理')
 })
+
+// ── 2026-11-28 安全审计：Release 下载地址白名单 ─────────────────────────────
+const { assertAllowedReleaseUrl } = await import('../src/update.ts')
+
+test('下载白名单：放行 GitHub 官方三处（API / 页面 / 对象存储）', () => {
+    assert.equal(assertAllowedReleaseUrl('https://api.github.com/repos/o/r/releases/latest').hostname, 'api.github.com')
+    assert.equal(assertAllowedReleaseUrl('https://github.com/o/r/releases/download/v1/x.tar.gz').hostname, 'github.com')
+  assert.equal(assertAllowedReleaseUrl('https://objects.githubusercontent.com/x.tar.gz').hostname, 'objects.githubusercontent.com')
+})
+
+test('下载白名单：拒绝非 https、第三方域名与畸形 URL', () => {
+    assert.throws(() => assertAllowedReleaseUrl('http://github.com/o/r/x.tar.gz'), /https/)
+    assert.throws(() => assertAllowedReleaseUrl('https://evil.example.com/x.tar.gz'), /白名单/)
+    assert.throws(() => assertAllowedReleaseUrl('https://github.com.evil.example.com/x'), /白名单/)
+  assert.throws(() => assertAllowedReleaseUrl('not a url'), /不合法/)
+})

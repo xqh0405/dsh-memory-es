@@ -15,6 +15,7 @@ import { join } from 'node:path'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 
 import type { EsClient } from './es/http.ts'
+import { checkAdmission } from './memory/admission.ts'
 import { assertWriteAllowed, personalIndexFor, type WriteMode } from './memory/common.ts'
 import { dshSessionsRoot } from './sessions.ts'
 import { DEFAULT_TIMEZONE, addDays, minutesOfDay, zonedDayStart, zonedParts } from './timezone.ts'
@@ -268,9 +269,17 @@ export async function writeJournal(
   date: string,
   content: string,
   timeZone: string = DEFAULT_TIMEZONE,
-): Promise<{ written: boolean; memory_id: string }> {
+): Promise<{ written: boolean; memory_id: string; quarantined?: boolean; reason?: string }> {
   // 写闸（2026-11-10 下沉）：日记是 LLM 产出的写入，维护期不落库
   assertWriteAllowed(deps, '日记写入')
+  /**
+   * 2026-11-28 安全审计修复：日记是**模型对会话的摘要**，会话里出现过的明文口令
+   * 可能被摘要带出来。此前这里只有写闸、没有准入（save / traits / persona 都有），
+   * 于是这类内容会以 status=active 直写个人索引，之后还能被 promote 到团队库。
+   * 现在与其它写入口同口径：命中就写隔离态，不进检索、不进晋升候选。
+   */
+  const verdict = checkAdmission(content)
+  const quarantined = !verdict.allow
   const now = deps.now?.() ?? new Date()
   const index = personalIndexFor(deps.personalPrefix, deps.userId)
   const memoryId = journalMemoryId(date)
@@ -286,7 +295,8 @@ export async function writeJournal(
     importance: 'low',
     // 来源戳：定时任务写的日记（同 traits/persona）
     origin: 'tool',
-    status: 'active',
+    status: quarantined ? 'quarantine' : 'active',
+    ...(quarantined ? { quarantine_reason: verdict.reason } : {}),
     promote_state: 'none',
     distill_state: 'journal',
     review_state: 'auto',
@@ -296,8 +306,8 @@ export async function writeJournal(
   }
   // 用 id 覆盖写：同一天重跑是更新，不是新增一条
   await deps.writer.index(index, doc, { id: memoryId, refresh: 'wait_for' })
-  deps.log?.({ event: 'journal.write', date, chars: content.length })
-  return { written: true, memory_id: memoryId }
+  deps.log?.({ event: 'journal.write', date, chars: content.length, quarantined })
+  return { written: true, memory_id: memoryId, ...(quarantined ? { quarantined: true, reason: verdict.reason } : {}) }
 }
 
 /** 某天是否已经写过（据此避免重复调模型） */

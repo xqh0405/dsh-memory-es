@@ -11,7 +11,7 @@ import { describe, test } from 'node:test'
 
 import type { Projected } from '../src/fragment.ts'
 import { EsError } from '../src/es/http.ts'
-import { classifyInjectError, formatInjection, passesInjectGate, pickForInjection, pickForInjectionDetailed, pinnedSearchBody, resolveInjectPath, shouldSkipRepeatInjection } from '../src/recall-inject.ts'
+import { classifyInjectError, formatInjection, passesInjectGate, pickForInjection, pickForInjectionDetailed, pinnedSearchBody, resolveInjectPath, resolveModelBudget, shouldSkipRepeatInjection } from '../src/recall-inject.ts'
 
 function hit(id: string, content: string, source: 'personal' | 'team' = 'personal'): Projected {
   return {
@@ -235,5 +235,51 @@ describe('2026-11-18：同轮重复注入判定（turnOnce）', () => {
 
   test('seq 还没初始化（0）时不能跳 —— 否则首轮就丢记忆', () => {
     assert.equal(shouldSkipRepeatInjection(0, true), false)
+  })
+})
+
+describe('按 reader 模型解析注入预算（预算是模型的函数）', () => {
+  const fallback = { maxItems: 3, maxChars: 600 }
+
+  test('空表 / 未命中的模型：返回默认（等于没开这个能力）', () => {
+    assert.deepEqual(resolveModelBudget('deepseek-flash', [], fallback), fallback)
+    assert.deepEqual(resolveModelBudget('deepseek-flash', [{ model: 'gpt-x', maxItems: 5 }], fallback), fallback)
+    assert.deepEqual(resolveModelBudget(undefined, [{ model: 'deepseek', maxItems: 5 }], fallback), fallback)
+  })
+
+  test('精确相等优先于前缀', () => {
+    const table = [
+      { model: 'deepseek', maxItems: 2 },
+      { model: 'deepseek-flash', maxItems: 5, maxChars: 900 },
+    ]
+    assert.deepEqual(resolveModelBudget('deepseek-flash', table, fallback), {
+      maxItems: 5,
+      maxChars: 900,
+      matched: 'deepseek-flash',
+    })
+  })
+
+  test('前缀匹配取最长的一条（`deepseek` 命中 `deepseek-flash`）', () => {
+    const table = [
+      { model: 'deep', maxItems: 1 },
+      { model: 'deepseek', maxItems: 2 },
+    ]
+    assert.equal(resolveModelBudget('deepseek-flash', table, fallback).maxItems, 2)
+  })
+
+  test('只覆盖一个字段时，另一个回落到默认', () => {
+    assert.deepEqual(resolveModelBudget('weak-model', [{ model: 'weak', maxItems: 1 }], fallback), {
+      maxItems: 1,
+      maxChars: 600,
+      matched: 'weak',
+    })
+  })
+
+  test('0 视为未覆盖（配置层没有 optional，用 0 表示缺省）', () => {
+    assert.deepEqual(resolveModelBudget('weak-model', [{ model: 'weak', maxItems: 0, maxChars: 0 }], fallback), {
+      maxItems: 3,
+      maxChars: 600,
+      matched: 'weak',
+    })
   })
 })

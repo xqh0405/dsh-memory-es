@@ -99,7 +99,13 @@ export { looksLikeOpaqueSecret }
  * 而不是只取第一个 token（那样 `password：ab cd12345678` 会整条放行）。
  */
 const ASSIGN_PATTERN = new RegExp(
-  `(?:${CREDENTIAL_WORDS})\\s*(?:${ASSIGN_SEPARATORS})\\s*["']?([^\\n。；;]{2,60})`,
+  // 2026-11-23：凭据词与分隔符之间允许非句读字符。
+  // 真事：`超管密码于 2026-11-08 重置为 Zx7Kq2mN9pR4tY6w` —— 中文里「密码…重置为 X」
+  // 很常见，原正则要求紧跟「是/为」，这条直接漏判（实测量产服务器管理员明文口令进了晋升候选）。
+  // 2026-11-28 审计：跨度 20 → 40（更长的插入语也能被接住）；值放宽到 80 且**允许分号**
+  // —— 原来 `token=ab;cd1234` 会在分号处截成 `ab`，长度不足 6，整条被 continue 掉。
+  // 中文截断防线（值里出现中文就截断）仍在，所以放宽跨度不会把说明文字整片误伤。
+  `(?:${CREDENTIAL_WORDS})\\s*[^\\n。；;:：]{0,40}?(?:${ASSIGN_SEPARATORS})\\s*["']?([^\\n。]{2,80})`,
   'giu',
 )
 
@@ -111,8 +117,20 @@ const ASSIGN_PATTERN = new RegExp(
  * 同一套宽松判据会把技术文档整片误伤 —— 所以散文式要求值里**含数字**（见 detectSecret）。
  */
 const PROSE_ASSIGN_PATTERN = new RegExp(
-  `(?:${CREDENTIAL_WORDS})\\s*(?:${PROSE_SEPARATORS})\\s*["']?([^\\n。；;]{2,60})`,
+  `(?:${CREDENTIAL_WORDS})\\s*(?:${PROSE_SEPARATORS})\\s*["']?([^\\n。]{2,80})`,
   'giu',
+)
+
+/**
+ * `Authorization: Bearer <token>`：分隔符在关键词**前面**，赋值式正则挂不上，
+ * 所以单列一条（2026-11-28 审计：`bearer` 进了词表也照样漏）。
+ */
+const BEARER_TOKEN = /\bbearer\s+["']?([A-Za-z0-9._~+/=-]{16,})/iu
+
+/** `关键词 … 32~512 位 hex`：纯 hex 本身放过，紧邻凭据词时才判（2026-11-28 审计） */
+const CREDENTIAL_WORD_THEN_HEX = new RegExp(
+  `(?:${CREDENTIAL_WORDS})[^\\n]{0,40}?\\b([0-9a-fA-F]{32,512})\\b`,
+  'iu',
 )
 
 /** 扫描副本：去零宽 + NFKC，再剔除公钥块（规则与顺序的说明见 secret-rules） */
@@ -147,6 +165,11 @@ export function detectSecret(content: string): { matched: string; reason: string
     return { matched: mask(dsn[0]), reason: '命中带密码的连接串，已隔离待审' }
   }
 
+  const bearer = BEARER_TOKEN.exec(text)
+  if (bearer !== null) {
+    return { matched: mask(bearer[1]), reason: '命中 Bearer 令牌，已隔离待审' }
+  }
+
   // 显式赋值（`:` `=` 是 为）与散文式（is are）共用同一套「像不像值」的判断，
   // 只在「值要不要含数字」上分档 —— 理由见 PROSE_ASSIGN_PATTERN。
   const explicit = matchAssignment(ASSIGN_PATTERN, text, false)
@@ -154,6 +177,13 @@ export function detectSecret(content: string): { matched: string; reason: string
 
   const prose = matchAssignment(PROSE_ASSIGN_PATTERN, text, true)
   if (prose !== null) return prose
+
+  // 纯 hex 单独出现通常是哈希/提交号（放过），但**紧随凭据关键词**时它是密钥的常见形态
+  // （32/64 位 hex API key）。2026-11-28 审计补的这条，只加「关键词 + hex」组合，不改单 hex 口径。
+  const hexNear = CREDENTIAL_WORD_THEN_HEX.exec(text)
+  if (hexNear !== null) {
+    return { matched: mask(hexNear[1]), reason: '命中高熵十六进制串（紧邻凭据关键词），已隔离待审' }
+  }
 
   for (const token of text.split(/[\s"'\u0060,\uff0c\uff1b\uff08\uff09[\]{}<>]+/u)) {
     if (looksLikeOpaqueSecret(token)) {

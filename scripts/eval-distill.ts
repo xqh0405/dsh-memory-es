@@ -2,7 +2,7 @@
 /**
  * 蒸馏的本地模型 JSON 稳定性评测（阶段 D3）。
  *
- * 判据（docs/本地模型扩展.md D3）：用真实记忆跑 20~30 条，统计 `parseDistillOutput`
+ * 判据（internal/本地模型扩展.md D3）：用真实记忆跑 20~30 条，统计 `parseDistillOutput`
  * 的失败率；**失败率 >5% 不接**。
  *
  * 只读 ES、不写任何东西；模型调用走本地网关（不烧云端 token）。

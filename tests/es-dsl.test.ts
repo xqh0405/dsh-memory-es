@@ -146,6 +146,21 @@ describe('excludeMemoryTypes（阶段 7.1）', () => {
 })
 
 describe('阶段 13：as-of 过滤', () => {
+  test('historical：跳过 superseded_by 兜底，失效点与 asOf 比较（那时是否有效）', () => {
+    const at = new Date('2026-10-01T00:00:00.000Z')
+    const filters = buildFilters({
+      asOf: at,
+      historical: true,
+      status: ['active', 'superseded', 'expired'],
+    })
+    const text = JSON.stringify(filters)
+    // 当时有效、之后被取代的条目现在有 superseded_by，用它兜底会把正确答案挡掉
+    assert.doesNotMatch(text, /superseded_by/)
+    // valid_until/expires_at 必须与 asOf 比，不能与 now 比
+    assert.match(text, /"valid_until":\{"lt":"2026-10-01T00:00:00.000Z"\}/)
+    assert.match(text, /"expires_at":\{"lt":"2026-10-01T00:00:00.000Z"\}/)
+  })
+
   test('传 asOf 时加 created_at <= 该时间点（且不动其它过滤）', () => {
     const at = new Date('2026-10-01T00:00:00.000Z')
     const filters = buildFilters({ asOf: at })

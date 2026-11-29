@@ -12,22 +12,16 @@
  * 用法：
  *   node scripts/promote-team.ts --file cand-team-merged.json [--dry]
  *   候选格式：{ memories: [{ ...原 cand 字段, source_user: "xqh", source_id: "个人库完整id" }] }
- *   凭据取 .chat-inspect/creds/<source_user>.env
+ *   凭据：环境变量 MEM_USERNAME/MEM_PASSWORD 优先，其次 .chat-inspect/creds/<source_user>.env
  */
 import { readFileSync } from 'node:fs'
-import { homedir } from 'node:os'
-import { join } from 'node:path'
 
 import { pickNeighbors } from '../src/edges.ts'
 import type { Edge } from '../src/edges.ts'
+import { findTextDuplicate, type TextNeighbor } from './lib/dedupe.ts'
+import { clientFor } from './lib/es-creds.ts'
 import { knnBody } from '../src/es/dsl.ts'
-import { createEsClient } from '../src/es/http.ts'
-import type { EsClient } from '../src/es/http.ts'
 
-// 连接信息一律走环境变量：本仓库是公开的，不能把内网地址与家目录写死。
-// 本机用法：export MEM_ES_URL=https://<内网地址>:9200 MEM_ES_CA=/path/to/ca.crt
-const ES_URL = process.env.MEM_ES_URL ?? 'https://127.0.0.1:9200'
-const CA = process.env.MEM_ES_CA ?? join(homedir(), '.dsh', 'certs', 'es-ca.crt')
 const TEAM_INDEX = 'team_knowledge'
 const PERSONAL_PREFIX = 'personal_memory_'
 const DIMS = 1024
@@ -38,21 +32,7 @@ const DUP_SCORE = 0.85
 // 字面复核阈值（字符 bigram dice）：≥ 视为真重复；实测主题相近但内容新的一对仅 0.12
 const DUP_TEXT_SIM = 0.45
 
-/** 字符 bigram dice 相似度：对中文有效，0（完全不同）~1（全同） */
-function textSim(a: string, b: string): number {
-  const bigrams = (s: string): Set<string> => {
-    const t = new Set<string>()
-    const n = s.replace(/\s+/g, '')
-    for (let i = 0; i < n.length - 1; i++) t.add(n.slice(i, i + 2))
-    return t
-  }
-  const A = bigrams(a)
-  const B = bigrams(b)
-  if (A.size === 0 || B.size === 0) return 0
-  let inter = 0
-  for (const x of A) if (B.has(x)) inter++
-  return (2 * inter) / (A.size + B.size)
-}
+/** 字符 bigram dice 相似度与判重判定已抽到 ./lib/dedupe.ts（可单测） */
 
 /**
  * 规则版确定性摘要（19.3 第 3 步）：取正文首句，最长 80 字，**不调 LLM**。
@@ -100,30 +80,7 @@ function parseArgs(argv: string[]): Record<string, string> {
   return out
 }
 
-function loadCreds(uid: string): { username: string; password: string } {
-  const raw = readFileSync(new URL(`../.chat-inspect/creds/${uid}.env`, import.meta.url), 'utf8')
-  const get = (k: string): string => (raw.match(new RegExp(`^${k}=(.*)$`, 'm'))?.[1] ?? '').trim()
-  const username = get('MEM_USERNAME')
-  const password = get('MEM_PASSWORD')
-  if (!username || !password) throw new Error(`creds/${uid}.env 缺 MEM_USERNAME/MEM_PASSWORD`)
-  return { username, password }
-}
-
-const clientCache = new Map<string, EsClient>()
-function clientFor(uid: string): EsClient {
-  const hit = clientCache.get(uid)
-  if (hit) return hit
-  const creds = loadCreds(uid)
-  const client = createEsClient({
-    url: ES_URL,
-    caCertPath: CA,
-    username: creds.username,
-    password: creds.password,
-    requestTimeoutMs: 20_000,
-  })
-  clientCache.set(uid, client)
-  return client
-}
+// 凭据与客户端已抽到 ./lib/es-creds.ts（环境变量优先，文件兜底）
 
 async function main(): Promise<void> {
   const args = parseArgs(process.argv.slice(2))
@@ -204,16 +161,25 @@ async function main(): Promise<void> {
         // 主题相近 ≠ 内容重复：向量把同项目同主题的增量事实也判到 0.85+
         // （实测 cos=0.904 的一对，字面相似仅 0.12）。二次字面复核（字符 bigram dice）：
         // 真重复必然字面也像（≥0.45）；字面低 = 主题相近但内容全新 → 放行。
-        const near = scored.find((s) => s.score >= DUP_SCORE)
-        const nearDoc = near ? await teamClient.get(TEAM_INDEX, near.id).catch(() => null) : null
-        const nearContent = String((nearDoc?.source as { content?: string })?.content ?? '')
-        const ratio = nearContent === '' ? 0 : textSim(content, nearContent)
-        if (ratio >= DUP_TEXT_SIM) {
-          console.log(`  ~   ${tag} 真重复：cos=${best.toFixed(3)} 字面=${ratio.toFixed(2)} vs ${near?.id.slice(0, 8)}，跳过`)
+        // 2026-11-23：遍历**所有**分数达标的邻居再判字面，不再只看最高分那条——
+        // 最高分邻居可能恰好是「同主题的新内容」，真重复排在第二、三位会被漏掉。
+        const nearList: TextNeighbor[] = []
+        for (const near of scored) {
+          if (near.score < DUP_SCORE) continue
+          const nearDoc = await teamClient.get(TEAM_INDEX, near.id).catch(() => null)
+          nearList.push({
+            id: near.id,
+            score: near.score,
+            content: String((nearDoc?.source as { content?: string })?.content ?? ''),
+          })
+        }
+        const dupHit = findTextDuplicate(nearList, content, DUP_TEXT_SIM)
+        if (dupHit) {
+          console.log(`  ~   ${tag} 真重复：cos=${dupHit.score.toFixed(3)} vs ${dupHit.id.slice(0, 8)}，跳过`)
           skippedDup++
           continue
         }
-        console.log(`  +?  ${tag} 主题相近但内容新：cos=${best.toFixed(3)} 字面=${ratio.toFixed(2)}，放行`)
+        console.log(`  +?  ${tag} 主题相近但内容新：cos=${best.toFixed(3)}（复核 ${nearList.length} 条邻居），放行`)
       }
       const edges: Edge[] = pickNeighbors(scored, {
         minScore: EDGE_CFG.minScore,

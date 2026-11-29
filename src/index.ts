@@ -22,7 +22,7 @@ import { join } from 'node:path'
 import { Config, missingRouteWarning, personalIndexName, validateConfig, type ConfigType } from './config.ts'
 import { createEmbedder } from './embedding.ts'
 import { createEsClient } from './es/http.ts'
-import { defineSaveTool } from './memory/save.ts'
+import { defineSaveTool, saveMemory, type SaveDeps } from './memory/save.ts'
 import {
   dateKey,
   defineJournalTool,
@@ -36,7 +36,7 @@ import { classifyUserMessage, extractUserText, MoodEventThrottle } from './mood-
 import { createRecallObserver, createShadowWriter, resolveShadowPath } from './recall-shadow.ts'
 import { createLocalModelWriter, createReranker, resolveLocalModelsLogPath } from './local-models.ts'
 import { createLocalChat } from './local-chat.ts'
-import { classifyInjectError, composeInjection, isShortCommand, normalizePinnedHits, passesInjectGate, pinnedSearchBody, PINNED_FETCH_SIZE, RECALL_SECTION_NAME, resolveInjectPath, shouldSkipRepeatInjection, type DroppedItem, type InjectRecord } from './recall-inject.ts'
+import { classifyInjectError, composeInjection, isShortCommand, normalizePinnedHits, passesInjectGate, pinnedSearchBody, PINNED_FETCH_SIZE, RECALL_SECTION_NAME, resolveInjectPath, resolveModelBudget, shouldSkipRepeatInjection, type DroppedItem, type InjectRecord } from './recall-inject.ts'
 import { readMood, writeMood } from './memory/mood.ts'
 import { isDue, readUpdateState, runUpdate, type UpdateDeps } from './update.ts'
 import { setUpdateDeps } from './update-runtime.ts'
@@ -47,6 +47,8 @@ import { defineTraitsTool, runTraitsJob, TRAITS_SYSTEM } from './memory/traits.t
 import { defineReviewTool } from './memory/review.ts'
 import { defineHistoryTool } from './memory/history.ts'
 import { collectStream, pickRoute } from './memory/distillRunner.ts'
+import { AUTO_CAPTURE_SYSTEM, createAutoCapture, parseFacts } from './memory/autoCapture.ts'
+import { personalIndexFor } from './memory/common.ts'
 import { defineDistillTool } from './memory/distill.ts'
 import { runDistillJob, runDistillSweep } from './memory/distillRunner.ts'
 import { definePromoteTool } from './memory/promote.ts'
@@ -137,7 +139,7 @@ export function apply(ctx: Context, config: ConfigType): void {
   })
 
   /**
-   * 本地网关重排（docs/本地模型扩展.md 阶段 B）。
+   * 本地网关重排（internal/本地模型扩展.md 阶段 B）。
    *
    * **构造即零副作用**：不建连、不读凭据、不发请求。`enabled=false` 时
    * `createReranker` 返回的桩连 `memory_search` 的候选扩容都不会触发，
@@ -191,68 +193,202 @@ export function apply(ctx: Context, config: ConfigType): void {
     ttlMs: Math.max(1, config.admission.recentTtlMinutes) * 60_000,
   })
 
-  ctx.effect(
-    () =>
-      ctx.tools.register(
-        defineSaveTool({
+  // 保存依赖单独成对象：memory_save 工具与自动捕获共用同一份，
+  // 去重、准入、建边、蒸馏钩子因此不需要第二条写入路径。
+  const saveDeps: SaveDeps = {
+    userId,
+    personalPrefix,
+    // 只用于建边时区分文档边（2026-11-10 审查 P5/#20）：
+    // related 里已有文档边时不能按权重截断，否则记忆边被整组挤掉
+    docPrefix: config.index.docPrefix,
+    defaultDomain: config.defaults.domain,
+    // 阶段 24：写开关（全局 + 按域覆盖）；闸在 saveMemory 里，内部调用也过
+    writeMode: config.governance.write,
+    writeModeByDomain: config.governance.perDomain,
+    reader,
+    writer,
+    embed,
+    // 阶段 5.2：写入时建边（只写 related，不改检索；失败只记日志）
+    edges: {
+      enabled: config.edges.enabled,
+      topK: config.edges.topK,
+      minScore: config.edges.minScore,
+      maxScore: config.edges.maxScore,
+      dims: config.embedding.dims,
+    },
+    // 阶段 9：准入屏障与近似去重提示
+    admission: { enabled: config.admission.enabled },
+    similar: {
+      enabled: config.admission.similarEnabled,
+      score: config.admission.similarScore,
+      dims: config.embedding.dims,
+    },
+    recentRecalls: () => recallCache.recent(userId),
+    // 阶段 37：常驻段写入侧硬预算，与注入侧同一口径（见 save.ts 的 pinnedBudgetUsed）
+    pinnedBudget: { maxChars: config.recallInject.pinnedMaxChars },
+    log: (event) => logger.info('save %o', event),
+    // 入库后立刻返回，蒸馏在后台跑；失败只记日志，条目留在 distill_state=pending
+    onSaved: ({ memoryId, content, domain, route }) => {
+      // 阶段 38：新条目必须能被下一次同 query 检索看到，先清注入缓存
+      clearInjectResultCache()
+      if (!distillEnabled) return
+      void runDistillJob(
+        {
           userId,
           personalPrefix,
-          // 只用于建边时区分文档边（2026-11-10 审查 P5/#20）：
-          // related 里已有文档边时不能按权重截断，否则记忆边被整组挤掉
-          docPrefix: config.index.docPrefix,
-          defaultDomain: config.defaults.domain,
-          // 阶段 24：写开关（全局 + 按域覆盖）；闸在 saveMemory 里，内部调用也过
           writeMode: config.governance.write,
-          writeModeByDomain: config.governance.perDomain,
           reader,
           writer,
           embed,
-          // 阶段 5.2：写入时建边（只写 related，不改检索；失败只记日志）
-          edges: {
-            enabled: config.edges.enabled,
-            topK: config.edges.topK,
-            minScore: config.edges.minScore,
-            maxScore: config.edges.maxScore,
-            dims: config.embedding.dims,
-          },
-          // 阶段 9：准入屏障与近似去重提示
-          admission: { enabled: config.admission.enabled },
-          similar: {
-            enabled: config.admission.similarEnabled,
-            score: config.admission.similarScore,
-            dims: config.embedding.dims,
-          },
-          recentRecalls: () => recallCache.recent(userId),
-          // 阶段 37：常驻段写入侧硬预算，与注入侧同一口径（见 save.ts 的 pinnedBudgetUsed）
-          pinnedBudget: { maxChars: config.recallInject.pinnedMaxChars },
-          log: (event) => logger.info('save %o', event),
-          // 入库后立刻返回，蒸馏在后台跑；失败只记日志，条目留在 distill_state=pending
-          onSaved: ({ memoryId, content, domain, route }) => {
-            // 阶段 38：新条目必须能被下一次同 query 检索看到，先清注入缓存
-            clearInjectResultCache()
-            if (!distillEnabled) return
-            void runDistillJob(
-              {
-                userId,
-                personalPrefix,
-                writeMode: config.governance.write,
-                reader,
-                writer,
-                embed,
-                llm: getLlm() as never,
-                provider: config.distill.provider,
-                model: config.distill.model,
-                timeoutMs: config.distill.timeoutMs,
-                localChat,
-                log: (event) => logger.info('distill-run %o', event),
-              },
-              { memoryId, content, domain, route },
-            )
-          },
-        }),
-      ),
-    'dsh-memory-es.save',
-  )
+          llm: getLlm() as never,
+          provider: config.distill.provider,
+          model: config.distill.model,
+          timeoutMs: config.distill.timeoutMs,
+          localChat,
+          log: (event) => logger.info('distill-run %o', event),
+        },
+        { memoryId, content, domain, route },
+      )
+    },
+  }
+
+  ctx.effect(() => ctx.tools.register(defineSaveTool(saveDeps)), 'dsh-memory-es.save')
+
+  /**
+   * 阶段 40：自动记忆捕获（边聊边记）。
+   *
+   * 触发挂 `agent/turn-stopping`，空闲到点才跑；抽取走本地优先、云端回落（与蒸馏同一套路由）；
+   * 落库复用上面的 `saveDeps` —— 去重、准入、建边、蒸馏钩子全部自动继承，
+   * 不存在「自动写入绕过护栏」的第二条路径。
+   *
+   * 默认关：它是行为变更（后台替你写库），按护栏必须由部署方显式打开。
+   */
+  if (config.autoCapture.enabled) {
+    const captureCfg = {
+      ...config.autoCapture,
+      domain: config.autoCapture.domain === '' ? config.defaults.domain : config.autoCapture.domain,
+    }
+    /**
+     * 抽取：本地 4b 优先，失败回落宿主模型。
+     * 与蒸馏一样，**空正文判失败并回落**——不能把空串当「没有事实」写进日志。
+     */
+    const extractFacts = async (transcript: string, signal: AbortSignal): Promise<string[] | null> => {
+      /**
+       * 抽取没跑成的每一处都留一条 stderr。
+       *
+       * 2026-11-28 夜：两台成员容器的 distill 段没写 provider/model，实测只在 2ms 内
+       * 返回 auto_capture_extract_failed —— 日志里没有任何原因，只能靠「2 毫秒」反推。
+       * 现在把分支名与当时的路由配置一起打出来，下次一眼能看出是「没模型」还是「路由空配」。
+       */
+      const failExtract = (reason: string): null => {
+        console.error(`[auto-capture] extract_failed ${reason}`)
+        return null
+      }
+      let text: string | null = null
+      // 2026-11-28：自动捕获**默认直接走云端**。本地小模型这条路在没配凭据时
+      // 会先吃一次 401 再回落，白等一轮；要本地优先就把 autoCapture.localFirst 打开。
+      if (captureCfg.localFirst && config.distill.local.enabled) {
+        const attempt = await localChat.complete({
+          system: AUTO_CAPTURE_SYSTEM,
+          user: transcript,
+          maxTokens: captureCfg.localMaxTokens,
+          signal,
+        })
+        if ('text' in attempt) text = attempt.text
+        else console.error(`[auto-capture] local_failed ${attempt.error}（回落到云端）`)
+      }
+      if (text === null) {
+        const llm = getLlm() as {
+          prepareCall?: (config: unknown, signal: AbortSignal) => Promise<{
+            config: unknown
+            stream: (body: unknown) => unknown
+          }>
+        } | null
+        if (llm === null || typeof llm.prepareCall !== 'function') {
+          return failExtract('no-llm（宿主没有注入 llm 服务）')
+        }
+        const route = await pickRoute(llm as never, config.distill.provider, config.distill.model)
+        if (route === null) {
+          return failExtract(
+            `no-route provider=${config.distill.provider === '' ? '(空)' : config.distill.provider}`
+            + ` model=${config.distill.model === '' ? '(空)' : config.distill.model}`,
+          )
+        }
+        const call = await llm.prepareCall({ ...route, maxTokens: captureCfg.localMaxTokens }, signal)
+        text = await collectStream(
+          call.stream({
+            ...(call.config as Record<string, unknown>),
+            system: AUTO_CAPTURE_SYSTEM,
+            messages: [{ role: 'user', content: [{ type: 'text', text: transcript }] }],
+            purpose: 'memory-auto-capture',
+            signal,
+          }) as never,
+        )
+      }
+      const facts = parseFacts(text, captureCfg.maxFacts)
+      if (facts.length === 0) logger.info('auto-capture: 本回合没有可记的事实（chars=%d）', text.length)
+      return facts
+    }
+
+    const autoCapture = createAutoCapture({
+      config: captureCfg,
+      extract: extractFacts,
+      save: async (fact) => {
+        const result = await saveMemory(saveDeps, { content: fact, domain: captureCfg.domain, origin: 'agent' })
+        if (result.status !== 'created') return false
+        // 语义近似：saveMemory 只回 similar_to 提示、不阻塞写入（手动保存时那是「同义改写有价值」），
+        // 但自动写入没人复核，同一件事换个说法就会多一条——所以这里自己兜一道，命中就回滚。
+        if ((result.similar_to ?? []).length > 0) {
+          try {
+            await saveDeps.writer.delete?.(personalIndexFor(personalPrefix, userId), result.memory_id, { refresh: 'wait_for' })
+            logger.info('auto-capture 近似重复，已回滚写入 %s（近邻 %d 条）', result.memory_id, result.similar_to?.length ?? 0)
+          } catch (err) {
+            logger.info('auto-capture 近似重复但回滚失败：%s', String(err).slice(0, 200))
+          }
+          return false
+        }
+        return true
+      },
+      // ctx.logger 不进 docker logs（2026-11-28 排查踩坑：自动捕获一次没跑，
+      // 但在任何日志里都看不见）。这里**所有**事件都落一行 stderr：量很小（每回合最多一条），
+      // 换来的是「到底有没有触发」这件事可查——排查时最贵的就是这一条。
+      log: (event) => {
+        logger.info('auto-capture %o', event)
+        console.error(`[auto-capture] ${JSON.stringify(event)}`)
+      },
+    })
+
+    ctx.effect(() => {
+      const off = ctx.on(
+        'agent/turn-stopping',
+        (payload: {
+          agent: {
+            id: string
+            status?: string
+            session: { snapshotEvents: () => readonly { type: string; data?: unknown }[] }
+          }
+          turn: number
+        }) => {
+          console.error(`[auto-capture] turn-stopping agent=${payload.agent.id} turn=${payload.turn}`)
+          autoCapture.onTurnStopping({
+            turn: payload.turn,
+            agent: {
+              id: payload.agent.id,
+              status: payload.agent.status,
+              session: { snapshotEvents: () => payload.agent.session.snapshotEvents() },
+            },
+          })
+        },
+      )
+      return () => {
+        autoCapture.dispose()
+        off?.()
+      }
+    }, 'dsh-memory-es.auto-capture')
+    console.error(
+      `[auto-capture] 已启用：空闲 ${captureCfg.idleMs}ms / 间隔 ${captureCfg.minIntervalMs}ms / 单会话 ${captureCfg.maxPerSession} 次`,
+    )
+  }
 
   /**
    * 蒸馏兜底清扫（2026-11-04 巡检修复）。
@@ -1146,7 +1282,12 @@ export function apply(ctx: Context, config: ConfigType): void {
         }
       }
 
-      const recall = async (query: string, agentId: string, seq: number): Promise<string> => {
+      const recall = async (query: string, agentId: string, seq: number, modelId: string | undefined): Promise<string> => {
+        // 注入预算是 reader 模型的函数：按模型覆盖（空表 = 全局预算，行为完全不变）
+        const budget = resolveModelBudget(modelId, inject.modelBudgets, {
+          maxItems: inject.maxItems,
+          maxChars: inject.maxChars,
+        })
         const startedAt = Date.now()
         // key 带上 agentId：这份缓存是**进程级**的（一个插件实例一份），不加 agent
         // 会让同一容器里并发的两个会话互相复用对方的注入文本（2026-11-20 巡检发现）。
@@ -1208,8 +1349,8 @@ export function apply(ctx: Context, config: ConfigType): void {
             hits,
             pinnedEnabled: inject.pinnedEnabled,
             pinnedMaxChars: inject.pinnedMaxChars,
-            maxItems: inject.maxItems,
-            maxChars: inject.maxChars,
+            maxItems: budget.maxItems,
+            maxChars: budget.maxChars,
           })
           return {
             text: composed.text,
@@ -1357,7 +1498,15 @@ export function apply(ctx: Context, config: ConfigType): void {
         ): Promise<PromptAssembly> => {
           const assembly = await next()
           // AssembleContext 的公开类型只有 scope/signal；运行时由 dsh-agent 带上 agent
-          const agentId = String((context as AssembleContext & { agent?: { id?: string } }).agent?.id ?? '')
+          // （宿主实现是 `assembleContextFor(agent, signal)`，context.agent 就是完整 Agent）
+          const ctxAgent = (context as AssembleContext & {
+            agent?: { id?: string; options?: { model?: string } }
+            modelSelection?: { model?: string }
+          }).agent
+          const agentId = String(ctxAgent?.id ?? '')
+          // 模型 id：先看本次 agent 的活路由，再看本 step 捕获的选择；都没有就回到全局预算
+          const modelId = ctxAgent?.options?.model
+            ?? (context as AssembleContext & { modelSelection?: { model?: string } }).modelSelection?.model
           const query = lastMessage.get(agentId)
           if (query === undefined) return assembly
 
@@ -1365,7 +1514,7 @@ export function apply(ctx: Context, config: ConfigType): void {
           // 2026-11-18：本轮第几次 assemble —— 新用户消息会把计数归零，所以 1 就是本轮首个 step
           const seq = (assembleSeq.get(agentId) ?? 0) + 1
           assembleSeq.set(agentId, seq)
-          const text = await recall(query, agentId, seq)
+          const text = await recall(query, agentId, seq, modelId)
           if (text === '') return assembly
 
           return {

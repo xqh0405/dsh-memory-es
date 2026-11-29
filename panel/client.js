@@ -1915,6 +1915,58 @@ window.__ModuleLoader__.load({
       return { positions, radius: 540 }
     }
 
+    /**
+     * 银河皮肤铺满画布时留的边距（2026-11-26）。
+     *
+     * 横向留 6%（左上角还要浮工具条、右下角有版本水印），纵向留 8%。
+     * 太满会顶到浮层，太松就白占地方——用户要的正是"别浪费放大后的画布"。
+     */
+    const GALAXY_FIT_MARGIN = { x: 0.06, y: 0.08 }
+
+    /**
+     * 银河皮肤的「铺满画布」缩放倍率（2026-11-26）。
+     *
+     * 旧做法是 `min(width, height) / 900` 的死常数：它不知道布局实际有多大，
+     * 于是单盘只能吃到画布纵向的四成，双盘那两个盘心跨 2400 世界单位的宽度
+     * 必然被切出画面（截图里「团队 · 472」标签落在盘外空白处就是这个）。
+     * 这里把布局里的点按机位投一遍、量出屏幕外接框，再反推倍率：
+     * 画布变大就自动放大，双盘自动缩到能完整装下。
+     *
+     * 用**实际星点**而不是布局给的理论半径：旋臂是散着铺的，理论半径顶点
+     * 往往没有星落在正 x 方向上，量出来会比实际占位大 8% 左右（实测）。
+     * 取对称半宽（`max(|左|, |右|)`）而不是真包围盒的中点：拖动相机时构图
+     * 不会左右漂，代价只是构图偏一点时会浪费几个像素。
+     *
+     * 用**预设机位**而不是用户手上那份：拖动改 yaw/pitch、滚轮改 dist，
+     * 倍率若跟着它们走，转一圈盘会自己忽大忽小。
+     */
+    function galaxyFitUnit(layout, cam, width, height) {
+      const cy = Math.cos(cam.yaw)
+      const sy = Math.sin(cam.yaw)
+      const cp = Math.cos(cam.pitch)
+      const sp = Math.sin(cam.pitch)
+      // unit = 1 时的屏幕半宽/半高（含透视的近大远小）
+      let halfX = 0
+      let halfY = 0
+      for (const pos of layout.positions.values()) {
+        const x1 = pos.x * cy - pos.z * sy
+        const z1 = pos.x * sy + pos.z * cy
+        const y2 = pos.y * cp - z1 * sp
+        const z2 = pos.y * sp + z1 * cp
+        const persp = cam.focal / Math.max(120, cam.focal + z2 + cam.dist * 0.35)
+        const ax = Math.abs(x1 * persp)
+        const ay = Math.abs(y2 * persp)
+        if (ax > halfX) halfX = ax
+        if (ay > halfY) halfY = ay
+      }
+      // 布局还没算出来 / 空图时退回旧口径，别让首帧拿不到倍率
+      if (!(halfX > 0) || !(halfY > 0)) return Math.min(width, height) / 900
+      return Math.min(
+        (width * (1 - GALAXY_FIT_MARGIN.x)) / 2 / halfX,
+        (height * (1 - GALAXY_FIT_MARGIN.y)) / 2 / halfY,
+      )
+    }
+
     // ── 无限版布局（2026-11-18）────────────────────────────────────────────
 
     /**
@@ -1963,19 +2015,33 @@ window.__ModuleLoader__.load({
      * zoom，永远对齐，且天然左右对称。
      */
     /**
-     * 星环的初始落点：背景固定铺满，星环用 3D 相机自由环绕，这里只给一个屏幕偏移，
-     * 让默认机位下星环正好压在背景光带上。
+     * 星环的初始落点：背景固定（contain 完整显示、不随拖动移动），
+     * 这里只给一个屏幕偏移，让默认机位下星环正好压在背景光带上。
      *
      * 拖动/滚轮走的是 3D 相机（和银河版一模一样的环绕手感），所以旋转之后星环会离开光带——
      * 这是"能像星系那样转"的代价，用户要的就是这个自由。
      */
-    function fitInfinityPlane(width, height) {
-      const cover = Math.max(width / INFINITY_IMAGE.width, height / INFINITY_IMAGE.height)
-      const imgLeft = (width - INFINITY_IMAGE.width * cover) / 2
-      const imgTop = (height - INFINITY_IMAGE.height * cover) / 2
+    /**
+     * 无限皮肤的立绘摆放：contain 完整显示（2026-11-27 试验）。
+     *
+     * 旧做法是 cover 铺满：立绘是 1.5 的比例、画布普遍更宽（约 1.8），
+     * 上下会被切掉约 8%，角色的手和裙摆正好落在切口外。
+     * 改成 contain 之后整张立绘完整可见，左右多出来的部分由模糊底补上。
+     */
+    function infinityFit(width, height) {
+      const scale = Math.min(width / INFINITY_IMAGE.width, height / INFINITY_IMAGE.height)
       return {
-        offsetX: imgLeft + INFINITY_IMAGE.bandCx * cover - width / 2,
-        offsetY: imgTop + INFINITY_IMAGE.bandCy * cover - height / 2 + INFINITY_RING_DROP,
+        scale,
+        imgLeft: (width - INFINITY_IMAGE.width * scale) / 2,
+        imgTop: (height - INFINITY_IMAGE.height * scale) / 2,
+      }
+    }
+
+    function fitInfinityPlane(width, height) {
+      const fit = infinityFit(width, height)
+      return {
+        offsetX: fit.imgLeft + INFINITY_IMAGE.bandCx * fit.scale - width / 2,
+        offsetY: fit.imgTop + INFINITY_IMAGE.bandCy * fit.scale - height / 2 + INFINITY_RING_DROP,
       }
     }
 
@@ -2669,7 +2735,11 @@ window.__ModuleLoader__.load({
      * 做法：世界坐标 3D → yaw/pitch 旋转 → 透视 → 屏幕。
      * 不引 three.js：300 个点和 600 条边用不着渲染管线，手写这套更轻。
      */
-    const GALAXY_CAM = { yaw: -0.62, pitch: -0.46, dist: 840, focal: 1600 }
+    // 俯角 −0.62（约 36°）而不是原来的 −0.46（26°）：纵向占位 = sin(俯角)，
+    // 26° 时整张盘在屏幕上只有高度的四成，剩下全空着、星点挤成一条扁带。
+    // 画布变大之后这块空白更明显，所以往上抬一档（2026-11-26 用户定案 A 档）。
+    const GALAXY_CAM = { yaw: -0.62, pitch: -0.62, dist: 840, focal: 1600 }
+
     const GALAXY_ORBIT_SPEED = 0.0009 // 每帧 0.0009 rad ≈ 两分钟一圈
     const GALAXY_SHOW_LABELS = true // 截图配图时临时改成 false，避免带出项目名
 
@@ -2970,11 +3040,24 @@ window.__ModuleLoader__.load({
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
 
       if (skin === 'infinity') {
-        // 背景固定：立绘 cover 铺满画布，拖星环时它一动不动
+        // 背景固定：立绘完整显示（contain），拖星环时它一动不动
         ctx.fillStyle = '#02030a'
         ctx.fillRect(0, 0, width, height)
         if (SKIN_ASSET.imageOk && SKIN_ASSET.image !== null) {
-          drawCover(ctx, SKIN_ASSET.image, SKIN_ASSET.image.naturalWidth, SKIN_ASSET.image.naturalHeight, width, height)
+          const image = SKIN_ASSET.image
+          const fit = infinityFit(width, height)
+          // 两侧补底：同一张图 cover + 模糊压暗垫在下面，
+          // 免得 contain 之后左右各留一条又硬又空的直边
+          const filter = ctx.filter
+          ctx.filter = 'blur(32px) brightness(.5) saturate(.85)'
+          drawCover(ctx, image, image.naturalWidth, image.naturalHeight, width, height)
+          ctx.filter = filter
+          // 立绘本身完整放进画布：上下不再被切
+          ctx.drawImage(
+            image,
+            fit.imgLeft, fit.imgTop,
+            image.naturalWidth * fit.scale, image.naturalHeight * fit.scale,
+          )
         }
         ctx.fillStyle = 'rgba(2,4,12,.36)'
         ctx.fillRect(0, 0, width, height)
@@ -3187,8 +3270,12 @@ window.__ModuleLoader__.load({
       const lastFrameRef = React.useRef(0)
 
       // 无限皮肤的平面相机：zoom + 视角中心。进页面直接给固定机位，没有推近动画。
-      // 星环的屏幕落点偏移（背景是另一套，永远 cover 铺满不动；星环本身走 3D 相机）
+      // 星环的屏幕落点偏移（背景是另一套，永远完整显示不动；星环本身自由拖动）
       const planeRef = React.useRef({ offsetX: 0, offsetY: 0, baseScale: 0, zoom: 1 })
+
+      // 银河全图的「铺满画布」倍率缓存（2026-11-26）：key 是画布尺寸 + 单盘/双盘，
+      // layout 用引用比对。拖动、缩放手感不受影响，只有换数据集或改窗口才重算。
+      const fitRef = React.useRef({ key: '', layout: null, unit: 0 })
 
       React.useEffect(() => {
         let alive = true
@@ -3461,15 +3548,17 @@ window.__ModuleLoader__.load({
         // 无限皮肤的平面相机：固定机位，不做"全景 → 推近"的动画。
         // 尺寸变化时重算一次倍率，用户没手动缩放过就跟着走。
         if (skin === 'infinity' && focusId === null) {
-          // 落点与缩放都只跟画布尺寸走（cover 后光带在屏幕上的位置会变）
+          // 落点与缩放都只跟画布尺寸走（contain 后光带在屏幕上的位置会变）
           const plane = planeRef.current
           const fitted = fitInfinityPlane(width, height)
           plane.offsetX = fitted.offsetX
           plane.offsetY = fitted.offsetY
-          // 正交投影没有近大远小：星环宽度按画面比例算，左右两瓣才会严格等大。
+          // 正交投影没有近大远小：星环宽度按「立绘在屏幕上的宽度」算，左右两瓣才会严格等大。
+          // contain 之后立绘比画布窄，所以这里不能再直接用 width —— 否则环会撑出图外。
           // baseScale 跟画布走、zoom 存用户滚轮的倍率，两者分开才不会被每帧覆盖。
           const flatUnit = Math.min(width, height) / 900
-          plane.baseScale = (0.55 * width / (INFINITY_A * 2)) / flatUnit
+          const fit = infinityFit(width, height)
+          plane.baseScale = (0.55 * (INFINITY_IMAGE.width * fit.scale) / (INFINITY_A * 2)) / flatUnit
         }
 
         if (introPlaying) {
@@ -3495,7 +3584,7 @@ window.__ModuleLoader__.load({
             ctx.fillRect(0, 0, width, height)
           }
         }
-        // 无限的立绘是**固定背景**：cover 铺满、不随拖动与缩放移动，
+        // 无限的立绘是**固定背景**：contain 完整显示、不随拖动与缩放移动，
         // 已经画进 backdrop 缓存，这里不再每帧重绘。
         ctx.drawImage(backdrop.canvas, 0, 0, width, height)
         ctx.globalAlpha = 1
@@ -3513,6 +3602,24 @@ window.__ModuleLoader__.load({
         const cp = Math.cos(cam.pitch)
         const sp = Math.sin(cam.pitch)
         const unit = Math.min(width, height) / 900
+        // 银河全图：倍率按布局外接框铺满画布（2026-11-26）。
+        // 只在布局 / 画布尺寸变化时重算：拖动与滚轮改的是 yaw/pitch/dist，
+        // 倍率若跟着变，盘会一边转一边忽大忽小。
+        // 聚焦视图（球壳）与其它皮肤仍走上面的死常数，观感一字不改。
+        let viewUnit = unit
+        if (skin === 'galaxy' && focusId === null) {
+          const dual = (model.layout.disks ?? []).length > 0
+          const preset = SKIN_CAM.galaxy ?? GALAXY_CAM
+          const key = `${width}x${height}:${dual ? 1 : 0}`
+          const fit = fitRef.current
+          if (fit.key !== key || fit.layout !== model.layout) {
+            // 双盘时相机在 y 轴上退到 1.7 倍（见 dualRef 那段），量尺寸要用同一档视距，
+            // 否则倍率会按"更近的机位"算，盘一露头就被放大到画布外
+            const camForFit = { ...preset, dist: preset.dist * (dual ? 1.7 : 1) }
+            fitRef.current = { key, layout: model.layout, unit: galaxyFitUnit(model.layout, camForFit, width, height) }
+          }
+          viewUnit = fitRef.current.unit
+        }
         // 无限皮肤（全图模式）走平面变换：只有缩放 + 平移，背景图片与星点共用同一个 zoom。
         // 聚焦模式仍然走 3D——那里的布局是球壳，平面化会把邻居压成一圈。
         const plane = skin === 'infinity' && focusId === null ? planeRef.current : null
@@ -3548,7 +3655,7 @@ window.__ModuleLoader__.load({
           const z2 = py * sp + z1 * cp
           const persp = cam.focal / Math.max(120, cam.focal + z2 + camDist * 0.35)
           // 神经整体再收一档：云团要留边，别顶满画布（用户按"全部"定的大小）
-          const k = persp * unit * (skin === 'neural' ? 0.86 : 1)
+          const k = persp * viewUnit * (skin === 'neural' ? 0.86 : 1)
           return { x: width / 2 + x1 * k, y: height / 2 + y2 * k, z: z2, k }
         }
 
@@ -3608,7 +3715,9 @@ window.__ModuleLoader__.load({
             ? (dualDisks ? null : infinityDust(2600))
             : skin === 'dove'
               ? doveDust(1600)
-              : galaxyDust(3800)
+              // 3800 → 4600（2026-11-26）：盘铺满画布后同一份底噪摊在更大的面积上
+              // 会显得稀，按面积增幅补一点，"密实的盘"才不会变成"几颗散星"
+              : galaxyDust(4600)
         if (dust !== null) {
           ctx.globalCompositeOperation = 'lighter'
           // 无限的星尘与节点是同一支笔：都用 t0 + 进度求位置，才会一起沿 8 字流动。
@@ -4122,7 +4231,10 @@ window.__ModuleLoader__.load({
           ctx.font = '13px "Microsoft YaHei", system-ui, sans-serif'
           for (const disk of disks) {
             const anchor = project(disk.x, 0, disk.z)
-            const y = anchor.y + Math.max(30, disk.r * anchor.k * 0.95)
+            // 标签挂在盘的下沿：盘是被俯角压扁的椭圆，纵向半径是 r × sin(俯角)。
+            // 原来按 r 全值偏移，俯角一抬（0.46 → 0.62）标签就甩到盘外一大截。
+            const verticalR = disk.r * anchor.k * Math.abs(Math.sin(cam.pitch))
+            const y = anchor.y + Math.max(24, verticalR + 18)
             ctx.globalAlpha = 0.9
             ctx.fillStyle = disk.scope === 'team' ? 'rgba(150,190,255,.95)' : 'rgba(190,215,255,.95)'
             ctx.fillText(`${t(disk.labelKey)} · ${disk.count}`, anchor.x, y)

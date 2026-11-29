@@ -1,6 +1,6 @@
 {
   "name": "dsh-memory-es",
-  "version": "0.7.6",
+  "version": "0.7.7",
   "description": "DSH 记忆插件：Elasticsearch 双层记忆库（团队知识 + 个人记忆）",
   "keywords": [
     "dsh",
@@ -80,7 +80,8 @@
     "eval:write-cost": "node scripts/measure-write-cost.ts",
     "eval:longmemeval": "node scripts/eval-longmemeval.ts",
     "check:contracts": "node scripts/check-contracts.ts",
-    "tune": "node scripts/tune.ts"
+    "tune": "node scripts/tune.ts",
+    "scan:team-dups": "node scripts/team-dup-scan.ts"
   },
   "icon": "./panel/icon.svg"
 }

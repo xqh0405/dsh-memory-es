@@ -2176,3 +2176,34 @@ test('handlePersonaRestore：空恢复栈 404；有记录时把内核与贴图�
     else process.env.MEMORY_ES_PERSONA_PREV = oldEnv
   }
 })
+
+// ── 2026-11-28 安全审计回归：鉴权旁路与导出目录穿透 ──────────────────────────
+const { isPublicAssetRequest, resolveExportDir } = await import('../panel/index.js')
+
+test('isPublicAssetRequest：精确素材路径才免登录', () => {
+  assert.equal(isPublicAssetRequest('/memory-es/api/skin-asset', 'GET'), true)
+  assert.equal(isPublicAssetRequest('/memory-es/api/skin-asset?file=a.png', 'GET'), true)
+  // prefix 被剥掉的形态也认（handle 里两种都支持）
+  assert.equal(isPublicAssetRequest('/skin-asset', 'GET'), true)
+})
+
+test('isPublicAssetRequest：查询串里带 /skin-asset 不算（2026-11-28 blocker 回归）', () => {
+  // 修复前这两个都会返回 true → 整段跳过 admitRequest
+  assert.equal(isPublicAssetRequest('/memory-es/api/memories?x=/skin-asset', 'GET'), false)
+  assert.equal(isPublicAssetRequest('/memory-es/api/overview?x=/skin-asset', 'GET'), false)
+  assert.equal(isPublicAssetRequest('/memory-es/api/skin-asset/../../memories?x=/skin-asset', 'GET'), false)
+})
+
+test('isPublicAssetRequest：只放行 GET', () => {
+  assert.equal(isPublicAssetRequest('/memory-es/api/skin-asset', 'POST'), false)
+  assert.equal(isPublicAssetRequest('/memory-es/api/skin-asset', 'DELETE'), false)
+})
+
+test('resolveExportDir：镜像目录内放行，`..` 与外部路径一律拒绝', () => {
+  const root = resolveExportDir('')
+  assert.equal(typeof root, 'string')
+  assert.equal(resolveExportDir(`${root}/sub`), `${root}/sub`)
+  assert.equal(resolveExportDir(`${root}/../../etc`), null, '`..` 必须挡掉')
+  assert.equal(resolveExportDir('/etc'), null)
+  assert.equal(resolveExportDir(`${root}-evil`), null, '同前缀的兄弟目录不能算在内')
+})

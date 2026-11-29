@@ -383,12 +383,47 @@ export async function fetchLatestRelease(
   return { version: tag, assets }
 }
 
+/**
+ * Release 附件只允许从这几个主机取：GitHub 的 API、页面与对象存储（附件下载会 302 到
+ * objects.githubusercontent.com）。2026-11-28 审计：原来 download() 不限域名、跟随重定向，
+ * 一个被改过的 release 元数据就能把包指向任意地址。
+ */
+const ALLOWED_RELEASE_HOSTS = new Set([
+  'github.com',
+  'api.github.com',
+  'codeload.github.com',
+  'objects.githubusercontent.com',
+])
+
+/**
+ * 校验 Release 下载地址；不合法直接抛。导出给单测钉住。
+ *
+ * 只认 https + 白名单主机：**包与 .sha256 同源**，哈希只能防传输损坏、
+ * 防不了发布者，所以这里至少把「包指向第三方」这条路堵死。
+ */
+export function assertAllowedReleaseUrl(raw: string): URL {
+  let url: URL
+  try {
+    url = new URL(raw)
+  } catch {
+    throw new Error(`下载地址不合法：${raw.slice(0, 120)}`)
+  }
+  if (url.protocol !== 'https:') throw new Error(`下载地址必须是 https：${url.protocol}`)
+  if (!ALLOWED_RELEASE_HOSTS.has(url.hostname.toLowerCase())) {
+    throw new Error(`下载地址不在白名单内：${url.hostname}`)
+  }
+  return url
+}
+
 async function download(url: string, dest: string, fetchImpl: typeof fetch): Promise<void> {
+  assertAllowedReleaseUrl(url)
   const response = await fetchImpl(url, {
     headers: { 'user-agent': 'dsh-memory-es-update' },
     signal: AbortSignal.timeout(180_000),
   })
   if (!response.ok) throw new Error(`下载失败：HTTP ${response.status}`)
+  // 重定向后的落点也要在白名单内：否则前一步就形同虚设
+  if (response.url !== '' && response.url !== url) assertAllowedReleaseUrl(response.url)
   const buffer = Buffer.from(await response.arrayBuffer())
   writeFileSync(dest, buffer)
 }
@@ -410,6 +445,19 @@ function extractPackage(
   spawn: typeof spawnSync,
 ): string {
   const target = join(workDir, `dsh-memory-es-${version}`)
+  // 2026-11-28 审计：解包前先看成员清单，拒绝绝对路径与 `..`（GNU tar 默认拦，
+  // 但它是「默认」不是「保证」——换个 tar 实现或加参数就失效，这里是第二道）。
+  const listing = spawn('tar', ['tzf', archive], { encoding: 'utf8', timeout: 60_000 })
+  if (listing.status !== 0) {
+    throw new Error(`读取包清单失败：${String(listing.stderr ?? listing.error ?? '').slice(0, 200)}`)
+  }
+  for (const name of String(listing.stdout ?? '').split('\n')) {
+    const trimmed = name.trim()
+    if (trimmed === '') continue
+    if (trimmed.startsWith('/') || trimmed.split('/').includes('..')) {
+      throw new Error(`包内含非法路径：${trimmed.slice(0, 120)}`)
+    }
+  }
   const result = spawn('tar', ['xzf', archive, '-C', workDir], { encoding: 'utf8', timeout: 120_000 })
   if (result.status !== 0) {
     throw new Error(`解包失败：${String(result.stderr ?? result.error ?? '').slice(0, 200)}`)

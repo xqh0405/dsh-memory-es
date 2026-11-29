@@ -109,6 +109,7 @@ describe('saveMemory 准入：凭据', () => {
       })
       assert.equal(result.status, 'rejected', '被隔离是 rejected，不是 created')
       assert.equal(result.quarantined, true)
+      assert.equal(result.reason_code, 'quarantine', '机读原因码要能区分「准入隔离」')
       assert.equal(result.deduped, false)
       assert.match(result.text, /隔离待审/)
       assert.equal(written.length, 1, '隔离也要落库，不能丢弃')

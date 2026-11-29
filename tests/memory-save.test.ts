@@ -597,6 +597,7 @@ describe('阶段 37：去重回执带 try_instead', () => {
     try {
       const result = await saveMemory(makeDeps(fake), { content: '一条事实' })
       assert.equal(result.status, 'merged')
+      assert.equal(result.reason_code, 'duplicate', '机读原因码要能区分「哈希去重」')
       assert.ok(result.try_instead, '去重命中必须给下一步')
       assert.match(result.try_instead, /memory_get/)
       assert.match(result.try_instead, /memory_update_status/)

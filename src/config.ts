@@ -61,7 +61,7 @@ export interface ConfigType {
     dims: number
   }
   /**
-   * 本地推理网关（共享连接块，见 docs/本地模型扩展.md）。
+   * 本地推理网关（共享连接块，见 internal/本地模型扩展.md）。
    * `baseUrl` 留空 = rerank / 本地蒸馏 / 视觉全部视为未配置，零请求。
    */
   localModels: {
@@ -162,6 +162,22 @@ export interface ConfigType {
     provider: string
     model: string
     timeoutMs: number
+  }
+  /** 阶段 40：自动记忆捕获（回合结束后后台抽取；默认关） */
+  autoCapture: {
+    enabled: boolean
+    idleMs: number
+    minIntervalMs: number
+    maxPerSession: number
+    maxContextChars: number
+    maxFacts: number
+    /** 留空 = defaults.domain */
+    domain: string
+    localMaxTokens: number
+    /** 单次抽取的超时（毫秒）；到点 abort，避免一次不返回把捕获器永久卡住 */
+    timeoutMs: number
+    /** 是否先试本地小模型；false = 直接走云端（2026-11-28 用户指定：自动捕获只走云端） */
+    localFirst: boolean
   }
   /** 阶段 9：写入准入屏障（凭据 / 检索原文再摄取 → 隔离待审） */
   admission: {
@@ -276,6 +292,13 @@ export interface ConfigType {
      */
     pinnedEnabled: boolean
     pinnedMaxChars: number
+    /**
+     * 按 reader 模型覆盖注入预算（默认空表 = 全部模型用 maxItems / maxChars）。
+     *
+     * 为什么单独一张表：外部实证里弱模型给多了反而更差，但「哪个模型算弱」不能由程序猜，
+     * 必须显式配。匹配先精确、再按模型 id 前缀取最长命中。
+     */
+    modelBudgets: Array<{ model: string; maxItems?: number; maxChars?: number }>
   }
   /**
    * 自更新（2026-11-11）。
@@ -390,7 +413,7 @@ export const Config: z<ConfigType> = z.object({
       .description('向量维度，必须与索引 mapping 一致。'),
   }),
   /**
-   * 本地推理网关（docs/本地模型扩展.md 的共享连接块）。
+   * 本地推理网关（internal/本地模型扩展.md 的共享连接块）。
    *
    * **默认留空 = 全部本地能力视为未配置**：没配的人必须零感知、零延迟、零行为变更。
    * 配了 `baseUrl` 也不会自动开任何能力——各能力的 `enabled` 仍各自默认 false。
@@ -584,6 +607,36 @@ export const Config: z<ConfigType> = z.object({
         .description('本地蒸馏的读超时（毫秒）。后台任务，比 rerank 宽松得多。'),
     }).default({}),
   }),
+  /**
+   * 阶段 40：自动记忆捕获（边聊边记）。
+   *
+   * **默认关**——它会在后台替你写库，属于「行为变更」，按护栏得由部署方显式打开。
+   * 打开后：每个回合结束、空闲 `idleMs` 之后，把这一回合抽成 0~N 条事实落库。
+   * 只新增不合并（mem0 v3 的口径），去重交给 saveMemory 既有的近似去重与准入。
+   */
+  autoCapture: z.object({
+    enabled: z.boolean().default(false)
+      .description('回合结束后自动抽取事实并写入记忆。默认关：打开等于允许后台替你写库。'),
+    idleMs: z.number().step(1).min(5_000).max(600_000).default(30_000)
+      .description('回合结束后等多久再抽（毫秒）。用户接着聊会重置，避免抽到半截对话。'),
+    minIntervalMs: z.number().step(1).min(30_000).max(86_400_000).default(300_000)
+      .description('两次自动捕获之间的最小间隔（毫秒）。防止长会话每轮都烧一次模型。'),
+    maxPerSession: z.number().step(1).min(0).max(200).default(20)
+      .description('单会话最多自动捕获几次；0 = 不限制次数（仍受 enabled 控制）。'),
+    maxContextChars: z.number().step(1).min(2_000).max(200_000).default(24_000)
+      .description('喂给抽取模型的对话文本上限（字符），超出保留尾部。'),
+    maxFacts: z.number().step(1).min(1).max(10).default(3)
+      .description('一次最多落库几条事实。宁少勿多：自动写进来的账最难清。'),
+    domain: z.string().default('')
+      .description('自动捕获落库的业务域；留空用 defaults.domain。'),
+    localMaxTokens: z.number().step(1).min(256).max(8_192).default(1_200)
+      .description('抽取调用的 maxTokens（本地模型没有按量计费，给宽一点）。'),
+    timeoutMs: z.number().step(1).min(5_000).max(600_000).default(60_000)
+      .description('单次抽取的硬超时（毫秒）。到点 abort 并记日志；没有它，一次不返回的调用会把这个会话永久卡在 running。'),
+    localFirst: z.boolean().default(false)
+      .description('是否先试本地小模型再回落云端。默认 false：自动捕获直接走云端'
+        + '（本地模型未配凭据时会先吃一次 401，白等一轮）。'),
+  }).default({}),
   /**
    * 阶段 9：写入准入屏障。
    *
@@ -780,6 +833,15 @@ export const Config: z<ConfigType> = z.object({
       .description('pinned 段的独立字符预算，**不挤占** maxChars（检索段仍用完整预算）。'
         + '默认 800 ≈ 400 token（2026-11-09 从 600 上调：成员下沉的规则条数比预估多，600 会把第 3 条挤掉）；'
         + '0 = 不注入 pinned（等价于关掉这一段，但保留开关语义）。'),
+    modelBudgets: z.array(z.object({
+      model: z.string().min(1),
+      // 0 = 该字段未覆盖（schemastery 没有 .optional()，用 0 表示缺省最省事）
+      maxItems: z.number().step(1).min(0).max(20).default(0),
+      maxChars: z.number().step(1).min(0).max(4_000).default(0),
+    })).default([])
+      .description('按 reader 模型覆盖注入预算（空表 = 全部模型用 maxItems / maxChars）。'
+        + '匹配先精确相等、再按模型 id 前缀取最长命中（`deepseek` 命中 `deepseek-flash`）。'
+        + '依据：注入预算是 reader 模型的函数——弱模型给多了反而更差，但哪个模型算弱必须显式配。'),
   }),
   /*
    * 自更新（2026-11-11）。
@@ -792,8 +854,13 @@ export const Config: z<ConfigType> = z.object({
    * 索引字段补一次全体受益；所以只有管理员实例开 true，成员实例只换代码。
    */
   update: z.object({
-    enabled: z.boolean().default(true)
-      .description('是否自动检查并安装新版本（默认开）。关掉后连检查也不做。'),
+    /**
+     * 2026-11-28 安全审计后**改为默认关**：包与 .sha256 同源取自 GitHub Release，
+     * 哈希只能防损坏、防不了发布者，而这条通路的终点是本机执行 install.sh 并重启。
+     * 要自动升级的实例请在 profile 里显式写 update.enabled: true（并确认 repo 可信）。
+     */
+    enabled: z.boolean().default(false)
+      .description('是否自动检查并安装新版本（默认关）。关掉后连检查也不做。'),
     at: z.string().default('06:00')
       .description('每天几点检查（HH:MM，按 timeZone 解释）。成员保持 06:00；'
         + '管理员实例建议 05:30，保证「先迁移索引、再让成员升级」。'),
