@@ -1024,20 +1024,25 @@ function summarizeInjectRecords(records) {
           ? r.pinnedItems.length
           : 0
 
+    // 短指令回合（只注常驻、不检索）不进任何比率的**分母**（见下方 retrievalRuns），
+    // 那它也不能进「整段注入」的分子 —— 否则 395/388 这种 >100% 的比率会出现
+    // （2026-12-02 巡检在注入页实测 101.8%）。
+    const countsForWhole = outcome !== 'short_query'
+
     if (typeof r.pinnedInjected === 'number') {
       // 新版：outcome 就是检索段的真实结果
       newStyle += 1
       if (outcome === 'injected') {
         recallInjected += 1
-        wholeInjected += 1
+        if (countsForWhole) wholeInjected += 1
         if (Array.isArray(r.items)) itemCounts.push(r.items.length)
         if (typeof r.chars === 'number') charCounts.push(r.chars)
-      } else if (pinnedCount > 0) {
+      } else if (pinnedCount > 0 && countsForWhole) {
         wholeInjected += 1
       }
     } else if (outcome === 'injected') {
       // 旧版：pinnedOnly=true 说明这条 outcome 是被 pinned 折叠出来的，检索段结果已不可知
-      wholeInjected += 1
+      if (countsForWhole) wholeInjected += 1
       if (r.pinnedOnly === true) {
         legacyFolded += 1
       } else {
@@ -3722,6 +3727,11 @@ async function handlePersonaLock(ctx, res, req) {
   if (!requireLocalWrite(ctx, res)) return null
   const body = await readJsonBody(req)
   const id = String(body.value?.id ?? '').trim()
+  // 2026-12-02 审计：这里原来直接 `join(presetDir(), id + '.md')`，`id` 可控 →
+  // `../victim` 能逃出预设目录，往宿主任意带 frontmatter 的 .md 里插一行。
+  // 与 Unlock 同口径：只认 listPresets() 里真实存在的名字。
+  const preset = listPresets().find((item) => item.name === id)
+  if (!preset) return json(res, 404, { ok: false, error: `没有这个预设：${id === '' ? '（空）' : id}` })
   const path = join(presetDir(), `${id}.md`)
   if (!existsSync(path)) return json(res, 404, { ok: false, error: `没有这个预设：${id}` })
   const source = readFileSync(path, 'utf8')

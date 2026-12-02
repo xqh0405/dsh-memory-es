@@ -1598,6 +1598,23 @@ test('summarizeInjectRecords：四态分开统计，超时率与注入率各算�
   assert.equal(stats.avgMs, 198)
 })
 
+test('summarizeInjectRecords：短指令回合不进整段注入率的分子（避免 >100%）', () => {
+  // 2026-12-02 巡检在注入页实测到 101.8%：short_query 行被算进了 wholeInjected，
+  // 却被 retrievalRuns 减掉，于是分子含、分母不含。这里钉住「分子分母同口径」。
+  const records = [
+    { outcome: 'injected', pinnedInjected: 3, items: [{ memory_id: 'a' }], chars: 100, ms: 50 },
+    { outcome: 'low_confidence', pinnedInjected: 2, items: [], chars: 0, ms: 50 },
+    { outcome: 'short_query', pinnedInjected: 2, items: [], chars: 0, ms: 0 },
+    { outcome: 'short_query', pinnedInjected: 2, items: [], chars: 0, ms: 0 },
+  ]
+  const stats = summarizeInjectRecords(records)
+  assert.equal(stats.total, 4)
+  assert.equal(stats.shortSkipped, 2)
+  // 分母 = 4 - 2 = 2；分子 = 1（injected）+ 1（low_confidence 但常驻进了） = 2
+  assert.equal(stats.wholeInjectedRate, 1)
+  assert.ok(stats.wholeInjectedRate <= 1, '整段注入率是比率，不能超过 100%')
+})
+
 test('summarizeInjectRecords：空输入不产生 NaN', () => {
   const stats = summarizeInjectRecords([])
   assert.equal(stats.total, 0)
@@ -2206,4 +2223,45 @@ test('resolveExportDir：镜像目录内放行，`..` 与外部路径一律拒�
   assert.equal(resolveExportDir(`${root}/../../etc`), null, '`..` 必须挡掉')
   assert.equal(resolveExportDir('/etc'), null)
   assert.equal(resolveExportDir(`${root}-evil`), null, '同前缀的兄弟目录不能算在内')
+})
+
+test('handlePersonaLock：id 带路径穿越必须 404（2026-12-02 审计）', async () => {
+  // 原来直接 join(presetDir(), id + '.md')，`../victim` 能逃出预设目录，
+  // 往宿主任意带 frontmatter 的 .md 里插一行 tier_unlocked。这里钉住「只认白名单」。
+  const { mkdtempSync, writeFileSync, readFileSync, existsSync, rmSync } = await import('node:fs')
+  const { tmpdir } = await import('node:os')
+  const { join } = await import('node:path')
+  const dir = mkdtempSync(join(tmpdir(), 'persona-preset-'))
+  const prev = process.env.MEMORY_ES_PERSONA_PRESETS
+  process.env.MEMORY_ES_PERSONA_PRESETS = dir
+  try {
+    const outside = join(dir, '..', 'victim.md')
+    writeFileSync(outside, '---\ntier_unlocked: true\n---\n正文\n', 'utf8')
+    const before = readFileSync(outside, 'utf8')
+
+    const status = { code: 0, body: '' }
+    const res = {
+      writeHead(code) { status.code = code; return this },
+      end(text) { status.body = String(text ?? '') },
+    }
+    const ctx = fakeCtx([{
+      entry: { id: 'dsh-memory-es' },
+      inherited: { es: { url: 'https://es.example.com:9200' }, identity: { userId: 'u1' } },
+      override: undefined,
+    }])
+    const req = {
+      on(event, cb) {
+        if (event === 'data') cb(Buffer.from(JSON.stringify({ id: '../victim' })))
+        if (event === 'end') cb()
+      },
+    }
+    const { handlePersonaLock } = await import('../panel/index.js')
+    await handlePersonaLock(ctx, res, req)
+    assert.equal(status.code, 404, '穿越 id 应当被白名单挡下')
+    assert.equal(readFileSync(outside, 'utf8'), before, '目录外的文件不允许被改写')
+  } finally {
+    if (prev === undefined) delete process.env.MEMORY_ES_PERSONA_PRESETS
+    else process.env.MEMORY_ES_PERSONA_PRESETS = prev
+    rmSync(dir, { recursive: true, force: true })
+  }
 })

@@ -76,7 +76,6 @@ export interface AdmissionContext {
  * 现在两边 import 同一份规则；`id_card` / `phone` 刻意不上提（个人库里是正常内容）。
  */
 import {
-  ASSIGN_SEPARATORS,
   CREDENTIAL_WORDS,
   DSN_WITH_PASSWORD,
   KNOWN_TOKEN_PATTERNS,
@@ -97,15 +96,30 @@ export { looksLikeOpaqueSecret }
  * 分隔符带中文的「是 / 为」——中文会话里的口令几乎从不写成冒号。
  * 2026-11-02 评审起：值取到行尾/句末标点（最多 60 字），再判断「像不像一个值」，
  * 而不是只取第一个 token（那样 `password：ab cd12345678` 会整条放行）。
+ *
+ * 两档分隔符，跨度规则**不同**（2026-12-02 巡检修正）：
+ *
+ *  · `:` / `=` 必须**紧邻**凭据词（最多夹空白）。配置与代码里的赋值本来就是贴着的；
+ *    2026-11-28 把跨度放宽到 40 之后，技术叙述里「凭据词 … 后面某个等号」被整片接上，
+ *    实测把「面板开启密码复杂度、SSH MaxAuthTries=3/X11Forwarding=no」「签名是
+ *    request_token = md5(...)」这类句子全判成了赋值式口令。
+ *  · 中文「是 / 为」保留跨度，但夹在中间的那段**不许出现结构字符**（`=` `:` `;` `/`
+ *    `(` `{` 等）。真事：`超管密码于 2026-11-08 重置为 Zx7Kq2mN9pR4tY6w` —— 中文里
+ *    「密码…重置为 X」很常见，这段跨度必须留着；而代码片段恰好都带结构字符，因此能分开。
+ *
+ * 值的形态另有一道 `looksLikeSecretValue`（URL / 路径 / 代码片段 / 纯命令都不是值）。
  */
-const ASSIGN_PATTERN = new RegExp(
-  // 2026-11-23：凭据词与分隔符之间允许非句读字符。
-  // 真事：`超管密码于 2026-11-08 重置为 Zx7Kq2mN9pR4tY6w` —— 中文里「密码…重置为 X」
-  // 很常见，原正则要求紧跟「是/为」，这条直接漏判（实测量产服务器管理员明文口令进了晋升候选）。
-  // 2026-11-28 审计：跨度 20 → 40（更长的插入语也能被接住）；值放宽到 80 且**允许分号**
-  // —— 原来 `token=ab;cd1234` 会在分号处截成 `ab`，长度不足 6，整条被 continue 掉。
-  // 中文截断防线（值里出现中文就截断）仍在，所以放宽跨度不会把说明文字整片误伤。
-  `(?:${CREDENTIAL_WORDS})\\s*[^\\n。；;:：]{0,40}?(?:${ASSIGN_SEPARATORS})\\s*["']?([^\\n。]{2,80})`,
+const ASSIGN_ADJACENT_PATTERN = new RegExp(
+  // 2026-11-23：`token=ab;cd1234` 原来会在分号处截成 `ab`，长度不足 6 被 continue 掉，
+  // 于是值放宽到 80 且允许分号（2026-11-28 审计实测的绕过路径）。
+  // 中间允许一个引号：JSON 里是 `"password": "abc"`，词与冒号之间隔着一个 `"`。
+  `(?:${CREDENTIAL_WORDS})\\s*["']?\\s*[:=]\\s*["']?([^\\n。]{2,80})`,
+  'giu',
+)
+
+/** 中文散文式赋值：允许词与「是 / 为」之间夹说明，但那段不能是代码（见上方注释） */
+const ASSIGN_PROSE_ZH_PATTERN = new RegExp(
+  `(?:${CREDENTIAL_WORDS})[^\\n。；;:：=()\\[\\]{}/]{0,40}?(?:是|为)\\s*["']?([^\\n。]{2,80})`,
   'giu',
 )
 
@@ -170,12 +184,15 @@ export function detectSecret(content: string): { matched: string; reason: string
     return { matched: mask(bearer[1]), reason: '命中 Bearer 令牌，已隔离待审' }
   }
 
-  // 显式赋值（`:` `=` 是 为）与散文式（is are）共用同一套「像不像值」的判断，
-  // 只在「值要不要含数字」上分档 —— 理由见 PROSE_ASSIGN_PATTERN。
-  const explicit = matchAssignment(ASSIGN_PATTERN, text, false)
-  if (explicit !== null) return explicit
+  // 两档赋值式：紧邻的 `:`/`=`，与带说明跨度的中文「是/为」。散文式（is/are）另算，
+  // 值的判据更严（必须含数字）—— 理由见 PROSE_ASSIGN_PATTERN。
+  const adjacent = matchAssignment(ASSIGN_ADJACENT_PATTERN, text, false)
+  if (adjacent !== null) return adjacent
 
-  const prose = matchAssignment(PROSE_ASSIGN_PATTERN, text, true)
+  const zhProse = matchAssignment(ASSIGN_PROSE_ZH_PATTERN, text, false, false)
+  if (zhProse !== null) return zhProse
+
+  const prose = matchAssignment(PROSE_ASSIGN_PATTERN, text, true, false)
   if (prose !== null) return prose
 
   // 纯 hex 单独出现通常是哈希/提交号（放过），但**紧随凭据关键词**时它是密钥的常见形态
@@ -195,6 +212,71 @@ export function detectSecret(content: string): { matched: string; reason: string
 }
 
 /**
+ * 「像个值」的形态判据（2026-12-02 巡检补）：口令/令牌的值是**一个不透明片段**，
+ * 而技术叙述里被同一套正则捞出来的往往是别的东西。四种形态一律不算值：
+ *
+ *  1. URL（`http://…`）与路径（`/x/y` `~/x`）—— 真事：`master 是 http://…` 被判成赋值；
+ *  2. 代码片段 —— 含 `(` `)` `{` `}` `[` `]` `"` `'` `,` `|`；
+ *  3. 全大写下划线标识符（`JENKINS_TOKEN`）—— 那是变量名，不是值；
+ *  4. 散文式后面接的**不是口令短语**（`docker restart 容器名`）—— 那是一句命令。
+ *     多词值只在显式赋值（`password:` / `token=`）里整段放行；「是 / 为」「is / are」
+ *     后面只认「纯小写英文词」且首词不是运维动词的短语（`a very secret thing`）。
+ */
+const VALUE_STRUCTURAL_CHARS = /[()[\]{}<>"',|]/
+
+/**
+ * 类型声明里的词（`password: string` / `token: number`）。
+ *
+ * 2026-12-02 审计实测：相邻赋值把 TypeScript 接口里的 `password: string` 判成了口令，
+ * 一整段代码贴进记忆就被隔离。它们恒为 OTP 形态、不含数字，判为「不是值」。
+ */
+const TYPE_WORDS = new Set([
+  'string', 'number', 'boolean', 'bigint', 'symbol', 'object', 'any', 'unknown',
+  'never', 'void', 'null', 'undefined', 'true', 'false',
+])
+
+/** 纯小写英文词组成的短语：这是**口令短语**的形态（`a very secret thing`），不是命令 */
+const PLAIN_PASSPHRASE = /^[a-z]+(?:\s+[a-z]+)+$/
+
+/**
+ * 命令动词表（启发式）：散文式分隔符后面接一句命令时，那句话不是值。
+ *
+ * 真事（2026-12-02 巡检）：「重启口令是 docker restart <容器名>」被判成赋值式口令。
+ * 容器名带连字符时已由「纯小写词」这条挡掉，但 `docker restart test` 这类仍会命中。
+ * 只拦**首词**是已知运维动词的：口令短语极少以它开头，而误杀代价是「记了却没记住」。
+ */
+const COMMAND_VERBS = new Set([
+  'docker', 'kubectl', 'systemctl', 'service', 'journalctl', 'curl', 'wget', 'ssh', 'scp',
+  'rsync', 'git', 'npm', 'pnpm', 'yarn', 'node', 'python', 'pip', 'make', 'sudo',
+  'cd', 'ls', 'cat', 'rm', 'mv', 'cp', 'chmod', 'chown', 'tar', 'ps', 'grep', 'sed', 'awk',
+  'apt', 'yum', 'dnf', 'brew', 'bash', 'sh',
+  'restart', 'reload', 'start', 'stop', 'run', 'exec', 'kill',
+])
+
+function looksLikeSecretValue(value: string, allowPhrase: boolean): boolean {
+  // 结构字符只在**同时有空白**时才是「代码」的证据（`md5(request_time + token)`）。
+  // 2026-12-02 审计抓到过一个洞：早先无条件拒绝含 `,` `{}` 的值，于是
+  // `password: Kx9mQ2pL,7vR4tY6w` 这种带标点的强口令整条放行 —— 带标点恰恰是口令的常态。
+  if (VALUE_STRUCTURAL_CHARS.test(value) && /\s/u.test(value)) return false
+  // 以括号开头的是请求体/表达式（`{id, reference, ...}`），不是值
+  if (/^[([{]/u.test(value)) return false
+  if (value.includes('://')) return false
+  if (/^[~/]/.test(value)) return false
+  // 全大写下划线标识符（`JENKINS_TOKEN`）是变量名；但纯大写+数字的短串仍是常见的
+  // API key 形态（`ABCDEF123456`），不能一起放过 —— 差别就在那个下划线。
+  if (/^[A-Z][A-Z0-9]*_[A-Z0-9_]+$/.test(value)) return false
+  if (/\s/u.test(value)) {
+    // 显式赋值（`password:` / `token=`）后面的整段都算值，多词照旧放行；
+    // 中文散文（「口令是 …」）与英文 is/are 却常接着一句命令或说明，
+    // 只有「纯小写英文词」的短语形态才当口令短语（`a very secret thing`）。
+    if (allowPhrase) return true
+    if (!PLAIN_PASSPHRASE.test(value)) return false
+    if (COMMAND_VERBS.has(value.split(/\s+/u)[0] ?? '')) return false
+  }
+  return true
+}
+
+/**
  * 跑一条赋值式正则，做「像不像一个值」的二次判断；没命中或全被过滤返回 null。
  *
  * 这些过滤是**误杀防线**，别删：占位符（`<your-password>`）、纯说明文字
@@ -208,6 +290,7 @@ function matchAssignment(
   pattern: RegExp,
   text: string,
   requireDigit: boolean,
+  allowPhrase = true,
 ): { matched: string; reason: string } | null {
   pattern.lastIndex = 0
   for (let m = pattern.exec(text); m !== null; m = pattern.exec(text)) {
@@ -215,18 +298,36 @@ function matchAssignment(
     if (raw === '') continue
     // 值后面常跟中文说明（"password: Passw0rd123! 记一下"）：在第一个中文字符处截断，
     // 只看前缀——前缀为空说明这本来就是一句说明文字（"密码是见文档"），放过。
-    const value = raw.split(/[\u3400-\u9fff]/u)[0]?.trim() ?? ''
+    // 句读与包裹符号不是值的组成部分：`密码是 Zx7…,记一下` 的逗号属于句子（NFKC 会把
+    // 全角逗号折成半角）；JSON 里则是 `"password": "S3cret1234"` —— 首尾的引号/花括号是语法。
+    // `${VAR}` 形式的尾部 `}` 是语法不是分隔符，不能一起剥（否则占位符规则认不出来）
+    const bracedVar = raw.trim().startsWith('${')
+    const value = (raw.split(/[\u3400-\u9fff]/u)[0] ?? '')
+      .replace(/^[\s"'`{\[]+/u, '')
+      .replace(bracedVar ? /[\s"'`;,\]]+$/u : /[\s"'`;,\]}]+$/u, '')
     if (value === '') continue
-    if (PLACEHOLDER_PATTERN.test(value)) continue
+    // `password: <Zx7Kq2mN9pR4tY6w>` 这种「拿尖括号包起来的口令」不能当占位符放过：
+    // 括号里带数字就不像占位符（`<REDACTED>` / `<your-password>` 都不带数字）。
+    const bracketed = /^<(.+)>$/u.exec(value)
+    const unwrapped = bracketed !== null && /[0-9]/.test(bracketed[1] ?? '') ? bracketed[1]!.trim() : value
+    if (unwrapped !== value) {
+      if (unwrapped.length < 6) continue
+    } else if (PLACEHOLDER_PATTERN.test(value) || PLACEHOLDER_PATTERN.test(raw.trim())) {
+      // 用清理前的原值再判一次：`${MEM_KEY}` 去掉尾部 `}` 后不再匹配 `\$\{...\}` 占位符
+      continue
+    }
+    if (TYPE_WORDS.has(unwrapped.toLowerCase())) continue
     // 值必须像"东西"：含字母或数字
-    if (!/[A-Za-z0-9]/.test(value)) continue
-    if (requireDigit && !/[0-9]/.test(value)) continue
+    if (!/[A-Za-z0-9]/.test(unwrapped)) continue
+    if (requireDigit && !/[0-9]/.test(unwrapped)) continue
     // 单 token 沿用原判据（≥6 字符）；多词组合只要不是占位符就判——
     // `password: a very secret thing` 这种带空格的写法以前是完整的绕过路径。
-    const words = value.split(/\s+/u)
-    if (words.length === 1 && value.length < 6) continue
+    const words = unwrapped.split(/\s+/u)
+    if (words.length === 1 && unwrapped.length < 6) continue
+    // 形态不像值（URL / 路径 / 代码 / 变量名 / 一句话）→ 这不是凭据
+    if (!looksLikeSecretValue(unwrapped, allowPhrase)) continue
     return {
-      matched: mask(value),
+      matched: mask(unwrapped),
       reason: requireDigit
         ? '命中赋值式凭证（形如 password is ...），已隔离待审'
         : '命中赋值式凭证（形如 password: ...），已隔离待审',

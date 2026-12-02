@@ -125,9 +125,15 @@ export const MIN_OPAQUE_SECRET_LENGTH = 32
 
 export function looksLikeOpaqueSecret(token: string): boolean {
   if (token.length < MIN_OPAQUE_SECRET_LENGTH || token.length > 512) return false
-  if (!/^[A-Za-z0-9+/_=!@#$%^&*()+~-]+$/.test(token)) return false
+  // 括号不算 base64/口令字符：`sha256Hex(normalizeContent(rewritten))` 这类代码表达式
+  // 含 `(` 就被当高熵串隔离（2026-12-02 审计实测）；真 base64 从不带括号。
+  if (!/^[A-Za-z0-9+/_=!@#$%^&*+~-]+$/.test(token)) return false
   // 纯 hex = commit id / sha256 / 文件哈希，公开可共享，绝不该被当凭据
   if (/^[0-9a-f]+$/i.test(token)) return false
+  // `=` 只能是 base64 的**尾部**填充。出现在中间说明这是配置表达式/代码片段，
+  // 不是一段编码过的密钥：`connectTimeout=8e3+connectionLimit=2` 曾被当高熵串隔离
+  // （2026-12-02 巡检实测）。真实的 base64 密钥不会在中段带 `=`。
+  if (/=./.test(token)) return false
   // 必须大小写与数字混排：随机密钥几乎必然如此，普通标识符很难同时满足
   if (!/[A-Z]/.test(token) || !/[a-z]/.test(token) || !/[0-9]/.test(token)) return false
   // 含 base64 标点（+ / = / _）的长度 40 就够可疑；纯字母数字的长串要更长才判，

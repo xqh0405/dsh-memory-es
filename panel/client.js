@@ -16,23 +16,87 @@ window.__ModuleLoader__.load({
     const NS = 'dsh-memory-es'
     const API = '/memory-es/api'
 
-    // ── 面板状态 ↔ URL（阶段 16 收尾）────────────────────────────────────
+    // ── 面板状态 ↔ 本机存储（阶段 16 收尾；2026-11-29 从 URL hash 迁到 localStorage）──
     //
-    // 刷新页面、把链接发给别人、从别的会话切回来——都不该丢掉「我在看哪一页」。
-    // 用 hash 而不是 query：hash 不参与服务端路由，dsh 自己的路由不受影响；
-    // 前缀带命名空间，别的插件也用 hash 时互不干扰。
-    //
-    // 写回用 `replaceState` 而不是 `pushState`：切一次页签不该在浏览器历史里多一条，
-    // 否则「后退」要在十几个页签之间倒着走，那比不能还原还难用。
-    const URL_STATE_KEY = 'memory-es'
+    // 需求没变：刷新页面、从别的会话切回来，都该记住「我在看哪一页」。
+    // 变的只是落点。原来写进 `#memory-es?tab=...`，2026-11-29 复核后换掉的三个理由：
+    //   1. 宿主前端整包 grep 不到 location.hash / pushState / replaceState —— 它不解析这段
+    //      片段，所以「把链接发给别人也能回到那一页」这条收益不成立；
+    //   2. 实测直接打开带片段的 URL，宿主照样落在默认页；
+    //   3. 其他插件（better-sidebar / dsh-context / dsh-cost-meter）一律用 localStorage，
+    //      没有一个往地址栏写东西。
+    // 兼容：老书签里的 `#memory-es?...` 只在启动时读一次并入状态，随后把这段 hash 从地址栏
+    // 抹掉；之后地址栏不再变化。
+    const STORAGE_KEY = 'dsh-memory-es.panelState'
+    const LEGACY_HASH_KEY = 'memory-es'
 
-    /** 读面板状态；前缀不匹配（别的路由占用 hash）时返回空表 */
-    function readUrlState() {
-      if (typeof location === 'undefined') return new URLSearchParams()
-      const raw = location.hash
-      if (!raw.startsWith(`#${URL_STATE_KEY}`)) return new URLSearchParams()
-      const index = raw.indexOf('?')
-      return new URLSearchParams(index < 0 ? '' : raw.slice(index + 1))
+    /** 老版本写进地址栏的那段；没有就返回 null */
+    function readLegacyHash() {
+      if (typeof location === 'undefined') return null
+      if (!location.hash.startsWith(`#${LEGACY_HASH_KEY}`)) return null
+      const index = location.hash.indexOf('?')
+      return new URLSearchParams(index < 0 ? '' : location.hash.slice(index + 1))
+    }
+
+    /** 把历史片段从地址栏抹掉（pathname / search 原样保留）。抹不掉不影响功能 */
+    function dropLegacyHash() {
+      if (typeof history === 'undefined' || typeof location === 'undefined') return
+      if (!location.hash.startsWith(`#${LEGACY_HASH_KEY}`)) return
+      try {
+        history.replaceState(history.state ?? null, '', `${location.pathname}${location.search}`)
+      } catch (error) {
+        // 沙箱 / 权限受限时会抛：留在地址栏只是难看，不影响读写
+        console.warn('[记忆库] 清理历史 hash 失败:', String(error))
+      }
+    }
+
+    /** 把状态落盘；空表时删键，而不是留一个 `{}` */
+    function persistPanelState(params) {
+      if (typeof localStorage === 'undefined') return
+      try {
+        const plain = {}
+        for (const [key, value] of params.entries()) plain[key] = value
+        if (Object.keys(plain).length === 0) localStorage.removeItem(STORAGE_KEY)
+        else localStorage.setItem(STORAGE_KEY, JSON.stringify(plain))
+      } catch (error) {
+        // 隐私模式 / 配额满：状态不持久，页面本身照常可用
+        console.warn('[记忆库] 面板状态写入 localStorage 失败:', String(error))
+      }
+    }
+
+    /**
+     * 读面板状态（进程内只解析一次）。
+     *
+     * 容器仍是 URLSearchParams：调用侧一直按 `.get(key)`、缺失返回 null 写，
+     * 换普通对象会让 `raw === null` 那批判空全部失效。
+     * 合并顺序：localStorage 打底 → 老 hash 覆盖（它代表用户上一次显式点的页签）。
+     */
+    let panelState = null
+    function readPanelState() {
+      if (panelState) return panelState
+      const params = new URLSearchParams()
+      if (typeof localStorage !== 'undefined') {
+        try {
+          const raw = localStorage.getItem(STORAGE_KEY)
+          const stored = raw ? JSON.parse(raw) : null
+          if (stored && typeof stored === 'object') {
+            for (const [key, value] of Object.entries(stored)) {
+              if (typeof value === 'string') params.set(key, value)
+            }
+          }
+        } catch (error) {
+          // 脏数据不该让面板打不开：按空状态启动
+          console.warn('[记忆库] 面板状态解析失败，按空状态启动:', String(error))
+        }
+      }
+      const legacy = readLegacyHash()
+      if (legacy) {
+        for (const [key, value] of legacy.entries()) params.set(key, value)
+        dropLegacyHash()
+        persistPanelState(params)
+      }
+      panelState = params
+      return panelState
     }
 
     /**
@@ -41,41 +105,26 @@ window.__ModuleLoader__.load({
      * 合并而不是覆盖：星图的 scope 和浏览页的 status 由不同组件各自维护，
      * 谁先挂载都不该把对方的键清掉。
      */
-    function writeUrlState(patch) {
-      if (typeof history === 'undefined' || typeof location === 'undefined') return
-      const params = readUrlState()
+    function writePanelState(patch) {
+      const params = readPanelState()
       for (const [key, value] of Object.entries(patch)) {
         const empty = value === null || value === undefined || value === ''
           || (Array.isArray(value) && value.length === 0)
         if (empty) params.delete(key)
         else params.set(key, Array.isArray(value) ? value.join(',') : String(value))
       }
-      const query = params.toString()
-      const next = query === '' ? '' : `#${URL_STATE_KEY}?${query}`
-      if (location.hash === next) return
-      try {
-        history.replaceState(history.state ?? null, '', `${location.pathname}${location.search}${next}`)
-      } catch (error) {
-        // replaceState 被禁（沙箱/权限）时降级用 hash 赋值：代价是多一条历史记录，比状态丢掉强。
-        // 只在真失败时留一行 warn——正常路径不打日志（2026-11-03 的临时诊断行已撤）。
-        console.warn('[记忆库] replaceState 失败，改用 hash 赋值:', String(error))
-        try {
-          location.hash = next
-        } catch (error2) {
-          console.warn('[记忆库] hash 赋值也失败，本次状态不写回地址:', String(error2))
-        }
-      }
+      persistPanelState(params)
     }
 
-    /** 从 URL 读一个白名单内的枚举值；不在白名单就返回兜底值 */
-    function readUrlEnum(key, allowed, fallback) {
-      const raw = readUrlState().get(key)
+    /** 从本机存储读一个白名单内的枚举值；不在白名单就返回兜底值 */
+    function readPanelEnum(key, allowed, fallback) {
+      const raw = readPanelState().get(key)
       return raw !== null && allowed.includes(raw) ? raw : fallback
     }
 
-    /** 从 URL 读一个逗号分隔的多选值（交集白名单，避免脏数据进 state） */
-    function readUrlList(key, allowed) {
-      const raw = readUrlState().get(key)
+    /** 读一个逗号分隔的多选值（交集白名单，避免脏数据进 state） */
+    function readPanelList(key, allowed) {
+      const raw = readPanelState().get(key)
       if (raw === null || raw === '') return []
       const seen = new Set()
       for (const item of raw.split(',')) {
@@ -85,9 +134,9 @@ window.__ModuleLoader__.load({
       return [...seen]
     }
 
-    /** 从 URL 读一个数字（不在白名单就兜底） */
-    function readUrlNumber(key, allowed, fallback) {
-      const raw = readUrlState().get(key)
+    /** 读一个数字（不在白名单就兜底） */
+    function readPanelNumber(key, allowed, fallback) {
+      const raw = readPanelState().get(key)
       const value = raw === null ? Number.NaN : Number(raw)
       return allowed.includes(value) ? value : fallback
     }
@@ -990,12 +1039,16 @@ window.__ModuleLoader__.load({
         borderRight: '1px solid var(--dsw-alias-border-l1)',
         paddingRight: 8, marginBottom: 0,
       },
+      // 2026-12-02 巡检：激活页签原来用 `--dsw-alias-label-primary` 当文字色，
+      // 而主区底色用的是 static 中性色 —— 皮肤把 alias 这组 token 改成暗色系的浅色后，
+      // 浅色字压在浅色页签上，肉眼几乎看不见（真页面截图确认）。
+      // 现在文字色统一交给 WORKSPACE_CSS，与底色**用同一个明暗信号**，
+      // 不再出现「底走一套 token、字走另一套」。
       tab: (active) => ({
         appearance: 'none',
         border: 'none',
         borderLeft: active ? '2px solid var(--dsw-alias-brand-primary)' : '2px solid transparent',
         background: active ? 'rgba(120,160,255,.12)' : 'transparent',
-        color: active ? 'var(--dsw-alias-label-primary)' : 'var(--dsw-alias-label-secondary)',
         fontSize: 13,
         fontWeight: active ? 600 : 400,
         padding: '7px 10px',
@@ -1573,7 +1626,9 @@ window.__ModuleLoader__.load({
 
     /** 旋臂参数：布局与背景旋臂共用同一条曲线，节点才会真的"贴"在臂上 */
     const GALAXY_ARMS = 3
-    const GALAXY_R0 = 90 // 盘心半径
+    // 2026-12-02 用户反馈「星点太居中密集，应该往外扩散」：
+    // 盘心半径 90 → 140（内圈留空），外缘不动（半径会被归一化，改它只改比例不改版式）。
+    const GALAXY_R0 = 155 // 盘心半径
     const GALAXY_R1 = 520 // 盘面外缘
 
     /** 第 arm 条臂在半径 r 处的角度（对数螺旋，越往外臂越"甩"开） */
@@ -1594,8 +1649,8 @@ window.__ModuleLoader__.load({
       GALAXY_DUST.length = 0
       for (let i = 0; i < count; i += 1) {
         const t = (i + 0.5) / count
-        const reach = GALAXY_R1 * (0.55 + hashUnit(`dust-r-${i}`) * 0.85)
-        const r = Math.max(24, GALAXY_R0 * 0.35 + Math.sqrt(t) * reach)
+        const reach = GALAXY_R1 * (0.78 + hashUnit(`dust-r-${i}`) * 0.8)
+        const r = Math.max(GALAXY_R0 * 0.62, GALAXY_R0 * 0.7 + Math.pow(t, 0.4) * reach)
         const free = hashUnit(`dust-a-${i}`) * Math.PI * 2
         const pull = Math.pow(hashUnit(`dust-p-${i}`), 2.1) * 0.9
         const arm = Math.floor(hashUnit(`dust-arm-${i}`) * GALAXY_ARMS) % GALAXY_ARMS
@@ -1691,10 +1746,10 @@ window.__ModuleLoader__.load({
       // 核球：度数最高的一小撮压在盘心，给整张图一个"亮核"
       const degreeOf = (id) => byId.get(id)?.degree ?? 0
       const corePick = core.slice().sort((a, b) => degreeOf(b) - degreeOf(a) || (a < b ? -1 : 1))
-        .slice(0, Math.max(3, Math.round(core.length * 0.05)))
+        .slice(0, Math.max(3, Math.round(core.length * 0.035)))
       const coreSet = new Set(corePick)
       corePick.forEach((id, k) => {
-        const rr = Math.sqrt((k + 0.5) / corePick.length) * GALAXY_R0 * 0.9
+        const rr = Math.sqrt((k + 0.5) / corePick.length) * GALAXY_R0 * 0.45
         const theta = k * Math.PI * (3 - Math.sqrt(5))
         positions.set(id, {
           x: Math.cos(theta) * rr,
@@ -1725,9 +1780,10 @@ window.__ModuleLoader__.load({
         ordered.forEach((id, k) => {
           const t = (k + 0.5) / Math.max(1, total)
           // 半径按面积均匀（sqrt），再给 ±17% 抖动——星点应该铺满盘面，不是排在一条弧上
-          const radial = Math.sqrt(t)
+          // 指数 0.36：比面积均匀的 0.5 明显偏外（用户要求「再扩散一点」后从 0.44 再降）
+          const radial = Math.pow(t, 0.38)
           const baseR = GALAXY_R0 + radial * (GALAXY_R1 - GALAXY_R0)
-          const r = Math.max(32, baseR * (0.84 + hashUnit(id + '#r') * 0.34))
+          const r = Math.max(GALAXY_R0 * 0.5, baseR * (0.84 + hashUnit(id + '#r') * 0.34))
           // 自由角度：整张盘铺开
           const free = k * Math.PI * (3 - Math.sqrt(5)) + hashUnit(id + '#a') * Math.PI * 2
           // 朝所属臂拉：pull 用高次幂压小，多数节点保持散开，只有少数贴到臂上。
@@ -1921,7 +1977,7 @@ window.__ModuleLoader__.load({
      * 横向留 6%（左上角还要浮工具条、右下角有版本水印），纵向留 8%。
      * 太满会顶到浮层，太松就白占地方——用户要的正是"别浪费放大后的画布"。
      */
-    const GALAXY_FIT_MARGIN = { x: 0.06, y: 0.08 }
+    const GALAXY_FIT_MARGIN = { x: 0.03, y: 0.04 }
 
     /**
      * 银河皮肤的「铺满画布」缩放倍率（2026-11-26）。
@@ -2360,8 +2416,10 @@ window.__ModuleLoader__.load({
     // 神经版的两条纤维环：**扁椭圆**（横向长、纵向短），中心重合、倾角相反，
     // 所以在中心附近交叠成两个略错开的环——素材里就是这个形，不是两个大圆。
     // 布局（孤点落位）与绘制（环线）必须共用这一组数，否则星点会离开环。
-    const NEURAL_RING_A = 540 // 横向半轴
-    const NEURAL_RING_B = 200 // 纵向半轴
+    // 2026-11-29 用户反馈「交叉星环可以再大一点」：A/B 同比例放大 15%（540→620、200→230），
+    // 倾角不变——两条椭圆要一起放，只动一条会把交叉角改掉。
+    const NEURAL_RING_A = 620 // 横向半轴
+    const NEURAL_RING_B = 230 // 纵向半轴
     const NEURAL_RING_TILT = 0.62 // ±35.5°：交叉要明显，否则两条椭圆叠成一条
 
     function layoutNeural(graph) {
@@ -3207,9 +3265,9 @@ window.__ModuleLoader__.load({
     function GraphView({ t }) {
       const [state, setState] = React.useState({ loading: true, error: '', data: null })
       // 个人库与团队库分开画：默认团队，看个人要显式切换
-      const [scope, setScope] = React.useState(() => readUrlEnum('graphScope', ['team', 'personal', 'both'], 'team'))
-      // 星图皮肤（2026-11-18）：URL 优先（分享链接/刷新还原），其次 localStorage 里的"默认"
-      const [skin, setSkin] = React.useState(() => readUrlEnum('graphSkin', GRAPH_SKIN_IDS, readDefaultSkin()))
+      const [scope, setScope] = React.useState(() => readPanelEnum('graphScope', ['team', 'personal', 'both'], 'team'))
+      // 星图皮肤（2026-11-18）：面板状态里记着就优先用，没有才回落 localStorage 里的"默认"
+      const [skin, setSkin] = React.useState(() => readPanelEnum('graphSkin', GRAPH_SKIN_IDS, readDefaultSkin()))
       const [hover, setHover] = React.useState(null)
       // 星图的二级工具条默认收起（2026-11-22 用户要求：不要一排整块浮在画布上，
       // 只留一个按钮，点开才展开）。收起时画布完全无遮挡。
@@ -3220,16 +3278,16 @@ window.__ModuleLoader__.load({
       // 素材加载失败的提示：背景是"纯深空"还是"素材没到"在画面上分不出来，
       // 所以把原因写在工具栏上，出问题一眼能看到。
       const [assetNote, setAssetNote] = React.useState('')
-      // 只有用户**主动切过**才把皮肤写进 URL。
-      // 否则一进页面就把"默认值"钉进地址栏，之后改默认会被旧 URL 盖住，
+      // 只有用户**主动切过**才把皮肤写进面板状态。
+      // 否则一进页面就把"默认值"钉死，之后改默认会被旧值盖住，
       // 用户会觉得「设为默认没生效」。
       const skinTouchedRef = React.useRef(false)
       // 双透镜（2026-11-02）：来源=调暗、类型=隐藏。默认两个都不动，与之前看到的一样。
-      // 三项都进 URL：双透镜是「看完图之后的结论状态」，刷新丢掉等于白调一遍。
-      const [hiddenTypes, setHiddenTypes] = React.useState(() => new Set(readUrlList('graphHidden')))
-      const [dimTeam, setDimTeam] = React.useState(() => readUrlState().get('graphDim') === '1')
+      // 三项都进面板状态：双透镜是「看完图之后的结论状态」，刷新丢掉等于白调一遍。
+      const [hiddenTypes, setHiddenTypes] = React.useState(() => new Set(readPanelList('graphHidden')))
+      const [dimTeam, setDimTeam] = React.useState(() => readPanelState().get('graphDim') === '1')
       React.useEffect(() => {
-        writeUrlState({
+        writePanelState({
           graphScope: scope,
           graphHidden: [...hiddenTypes],
           graphDim: dimTeam ? '1' : '',
@@ -6518,10 +6576,10 @@ window.__ModuleLoader__.load({
     }
 
     function SearchLog({ t }) {
-      // 时间窗进 URL：分享「最近 90 天」的视图时对方看到的该是同一个窗口
-      const [days, setDays] = React.useState(() => readUrlNumber('logDays', [7, 30, 90], 7))
+      // 时间窗进面板状态：刷新后停在同一窗口，不用每次重新点
+      const [days, setDays] = React.useState(() => readPanelNumber('logDays', [7, 30, 90], 7))
       React.useEffect(() => {
-        writeUrlState({ logDays: days === 7 ? '' : days })
+        writePanelState({ logDays: days === 7 ? '' : days })
       }, [days])
       const [state, setState] = React.useState({ loading: true, error: '', data: null })
       const load = React.useCallback(() => {
@@ -6668,17 +6726,17 @@ window.__ModuleLoader__.load({
 
     // ── 记忆浏览 ─────────────────────────────────────────────────────────
     function Browse({ t, caps }) {
-      // 四个筛选进 URL（不含搜索词与页码：前者是临时输入、进了链接又长又容易把旧词带回来，
-      // 后者是临时位置）。默认值不写进 URL，保持链接干净。
-      const [scope, setScope] = React.useState(() => readUrlEnum('browseScope', ['both', 'personal', 'team'], 'both'))
+      // 四个筛选进面板状态（不含搜索词与页码：前者是临时输入、存下来容易把旧词带回来，
+      // 后者是临时位置）。默认值不写进去，保持存储干净。
+      const [scope, setScope] = React.useState(() => readPanelEnum('browseScope', ['both', 'personal', 'team'], 'both'))
       const [query, setQuery] = React.useState('')
-      const [status, setStatus] = React.useState(() => readUrlEnum('browseStatus', ['active', 'quarantine', 'all'], 'active'))
+      const [status, setStatus] = React.useState(() => readPanelEnum('browseStatus', ['active', 'quarantine', 'all'], 'active'))
       const [includePending, setIncludePending] = React.useState(true)
-      const [domains, setDomains] = React.useState(() => readUrlList('browseDomains'))
-      const [types, setTypes] = React.useState(() => readUrlList('browseTypes'))
+      const [domains, setDomains] = React.useState(() => readPanelList('browseDomains'))
+      const [types, setTypes] = React.useState(() => readPanelList('browseTypes'))
       const [page, setPage] = React.useState(0)
       React.useEffect(() => {
-        writeUrlState({
+        writePanelState({
           browseScope: scope === 'both' ? '' : scope,
           browseStatus: status === 'active' ? '' : status,
           browseDomains: domains,
@@ -7231,15 +7289,15 @@ window.__ModuleLoader__.load({
      * 两边共用同一份组件与同一套数据接口，只是页签不同，所以搬动没有第二套实现。
      */
     function MemoryPanel({ t, onStatus }) {
-      // 这份清单同时是**URL 白名单**（readUrlEnum 不在里面就回退 overview），
-      // 所以新增页签只加渲染分支、忘了加这里，`?tab=xxx` 会静默失效 —— 2026-11-06 踩过。
+      // 这份清单同时是**状态白名单**（readPanelEnum 不在里面就回退 overview），
+      // 所以新增页签只加渲染分支、忘了加这里，存进去的那个值会静默失效 —— 2026-11-06 踩过。
       const TAB_ORDER = ['overview', 'browse', 'searchlog', 'inject', 'graph', 'identity', 'persona', 'review', 'maint', 'config']
-      // 页签从 URL 还原：刷新/分享链接/从别的会话切回来都停在同一页
-      const [tab, setTab] = React.useState(() => readUrlEnum('tab', TAB_ORDER, 'overview'))
-      // 状态写回 URL。放进 effect 而不是 setTab 里，是因为概览页的「记忆浏览 →」也调 setTab，
-      // 一处 effect 覆盖所有入口，不用每处记得同时写 URL。
+      // 页签从本机存储还原：刷新、从别的会话切回来都停在同一页
+      const [tab, setTab] = React.useState(() => readPanelEnum('tab', TAB_ORDER, 'overview'))
+      // 状态写回本机存储。放进 effect 而不是 setTab 里，是因为概览页的「记忆浏览 →」也调 setTab，
+      // 一处 effect 覆盖所有入口，不用每处记得同时写状态。
       React.useEffect(() => {
-        writeUrlState({ tab })
+        writePanelState({ tab })
       }, [tab])
       // 工具条要显示 ES 状态与版本：由这里回报（它本来就要拉 overview），
       // 用 ref 存回调，免得把 onStatus 塞进 loadOverview 的依赖里导致重复请求。
@@ -7266,7 +7324,7 @@ window.__ModuleLoader__.load({
           .catch(() => setCaps({ loaded: true, canReview: false, canMaintain: false, role: 'reader', canDeletePersonal: false, canDeleteTeam: false }))
       }, [])
 
-      // URL 里的页签可能在当前身份下不可见（审核台/维护）：权限到了就回退概览。
+      // 存下来的页签可能在当前身份下不可见（审核台/维护）：权限到了就回退概览。
       // 不这么做会出现「页签栏里没有这一项、内容区却渲染它」的错位。
       React.useEffect(() => {
         if (!caps.loaded) return
@@ -7322,6 +7380,7 @@ window.__ModuleLoader__.load({
               key: value,
               type: 'button',
               style: S.tab(tab === value),
+              'aria-current': tab === value ? 'page' : undefined,
               onClick: () => setTab(value),
             }, label),
           ),
@@ -7388,6 +7447,13 @@ window.__ModuleLoader__.load({
       // 页签改成左侧竖排后不再需要"粘顶：底色与画布同色"那一层——
       // 它原本是防横向滚动时内容从页签条下面透上来。
       `[${WORKSPACE_ATTR}] [${TABS_ATTR}] { z-index: 2; background-color: transparent; }`,
+      // 页签文字色：跟主区底色同一套 static 中性色、同一个明暗信号。
+      // 别换回 `--dsw-alias-label-*`：2026-12-02 实测皮肤会把它们换成浅色，
+      // 结果激活页签的浅字压在浅色 pill 上（对比度几乎为 0，截图可见）。
+      `[${WORKSPACE_ATTR}] [${TABS_ATTR}] button { color: var(--dsw-static-neutral-bluish-700, #3f4756); }`,
+      `[${WORKSPACE_ATTR}] [${TABS_ATTR}] button[aria-current="page"] { color: var(--dsw-static-neutral-bluish-1000, #101319); }`,
+      `body[data-ds-dark-theme] [${WORKSPACE_ATTR}] [${TABS_ATTR}] button { color: var(--dsw-static-neutral-bluish-300, #a8b0bd); }`,
+      `body[data-ds-dark-theme] [${WORKSPACE_ATTR}] [${TABS_ATTR}] button[aria-current="page"] { color: var(--dsw-static-neutral-bluish-50, #f5f7fa); }`,
       // 原生控件的配色方案（2026-11-20 用户实测：暗色主题下「人格」页预设下拉展开后
       // 深底深字，几乎看不清）。原因：插件给 select 只写了内联 background/color，
       // 而 Chrome 的 option 弹层是 UA 自己画的，不继承这套配色；主题又没声明
@@ -7528,6 +7594,9 @@ window.__ModuleLoader__.load({
           if (document.getElementById(WORKSPACE_STYLE_ID) !== null) return
           const style = document.createElement('style')
           style.id = WORKSPACE_STYLE_ID
+          // WORKSPACE_CSS 已经是 join 过的字符串（定义处以 `].join('\n')` 结尾）；
+          // 2026-12-02 我把它当成数组又 join 了一次 → `WORKSPACE_CSS.join is not a function`
+          // → 整个 client 激活失败、侧栏入口消失。直接赋这个字符串即可。
           style.textContent = WORKSPACE_CSS
           document.head.appendChild(style)
           return () => style.remove()

@@ -111,6 +111,67 @@ describe('detectSecret：评审发现的绕过形态（回归）', () => {
   })
 })
 
+/**
+ * 2026-12-02 使用面巡检：线上 9 条隔离**逐条读原文全是误杀**，全是技术叙述被赋值式正则接上。
+ * 每条的形态都固化成负例（原文已脱敏改写，形状不变）；同时补一组正例对照，
+ * 证明这次收紧不是「少判」换来的。
+ */
+describe('detectSecret：技术叙述误杀（2026-12-02 巡检回归）', () => {
+  const narratives = [
+    ['口令是命令', '重启口令是 docker restart 服务名，进程链 tini → entrypoint.sh(pid 26)。'],
+    ['「是」后面接地址', '凭据在 ~/mcp/jenkins.env（source 后得三个变量），master 是 http://192.0.2.10:7999（沙箱可直连）。'],
+    ['key 落在配置文件', 'apiKeyEnv 走环境变量，key 写在同目录的配置文件里，改完重启才生效。'],
+    ['密码复杂度 + 内核参数', '面板开启密码复杂度、SSH MaxAuthTries=3/X11Forwarding=no、docker 开 live-restore。'],
+    ['签名公式（等号 + 函数调用）', '签名是 request_token = md5(request_time + token)，用的是明文 token 字段。'],
+    ['请求体示例（花括号）', '请求头 X-SLCE-API-TOKEN，body 为 {id, reference, ips:[...]}，其中 id 为 IP 组 id。'],
+    ['连接池参数', 'MySQL 适配器只设了 connectTimeout=8e3+connectionLimit=2，没有任何查询超时。'],
+    ['全大写变量名', '环境变量 JENKINS_USER:JENKINS_TOKEN 由脚本注入，不要写进配置文件。'],
+  ] as const
+
+  for (const [name, content] of narratives) {
+    test(`放行：${name}`, () => {
+      assert.equal(detectSecret(content), null, `技术叙述被误判成凭据：${content}`)
+    })
+  }
+
+  test('代码/类型声明/占位符不被当成口令（同上审计）', () => {
+    for (const content of [
+      'password: string',
+      'token: string;',
+      'secret: number;',
+      'const sha = sha256Hex(normalizeContent(rewritten))',
+      'token = md5(request_time + token)',
+      'api key = ${MEM_KEY}',
+      'token: <REDACTED>',
+      'password: <your-password>',
+    ]) {
+      assert.equal(detectSecret(content), null, `不应判成凭据：${content}`)
+    }
+  })
+
+  test('收紧后仍然拦得住真凭据（正例对照）', () => {
+    const still = [
+      '数据库 password: Passw0rd123!',
+      '生产库的口令：Kx8vN2mQ',
+      '超管密码于 2026-11-08 重置为 Zx7Kq2mN9pR4tY6w',
+      '这台机器密码是 a very secret thing',
+      'password：ab cd12345678',
+      'token=ab;cd1234',
+      'ELASTIC_PASSWORD=Zxcv1234',
+      '密码是 Zx7Kq2mN9pR4tY6w,记一下',
+      '{"password": "S3cret1234"}',
+      'DB_PASSWORD = "Abcd1234ef"',
+      // 2026-12-02 审计抓到的洞：带标点的强口令曾被「结构字符」判据整条放行
+      'password: Kx9mQ2pL,7vR4tY6w',
+      'pwd: S3cr{et}2024abcd',
+      'password: <Zx7Kq2mN9pR4tY6w>',
+    ]
+    for (const content of still) {
+      assert.notEqual(detectSecret(content), null, `真凭据被放行了：${content}`)
+    }
+  })
+})
+
 describe('looksLikeOpaqueSecret', () => {
   test('base64 形态命中', () => {
     assert.equal(looksLikeOpaqueSecret('U2FsdGVkX1+AbCdEf0123456789/XyZ+AbCdEf0123456789'), true)
