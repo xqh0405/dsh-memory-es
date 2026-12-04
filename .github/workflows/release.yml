@@ -64,6 +64,12 @@ jobs:
           body: |
             ## dsh-memory-es ${{ github.ref_name }}
 
+            ### 本次更新
+
+            ${{ github.event.head_commit.message }}
+
+            ---
+
             DSH（DeepSeek Harness）的记忆插件：Elasticsearch 存储与检索，
             个人记忆库 + 团队知识库双层隔离。
 
