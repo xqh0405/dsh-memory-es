@@ -57,6 +57,13 @@ jobs:
           tar tzf ./*.tar.gz >/dev/null
           sha256sum -c ./*.tar.gz.sha256
 
+      - name: 清理同名旧 Release
+        # 重推同一个 tag 时 action-gh-release 会更新已有记录，但不会替换 body
+        # （2026-12-04 实测：body 一直是第一次创建时的模板）。删掉重建才能让新模板生效。
+        run: gh release delete "${{ github.ref_name }}" -y || true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
       - name: 创建 Release 并上传附件
         uses: softprops/action-gh-release@v2
         with:
