@@ -1827,6 +1827,42 @@ async function handleMood(ctx, res) {
   }
 }
 
+/**
+ * 内置工程纪律的**面板展示副本**（顺序即注入顺序）。
+ *
+ * 唯一真源是 `src/prompt.ts` 的 `PERSONA_DISCIPLINE_PROMPT`。面板是独立的 bundle 条目，
+ * 按文件头的约定**不 import 主插件产物**（主产物要宿主 ctx 才有意义，且会把工具注册带进来），
+ * 所以这里留一份只读副本——与 CA 路径同一套取舍。
+ *
+ * 漂移由 `tests/discipline-parity.test.ts` 对拍钉住：改了 src 没改这里（或反过来）会红。
+ */
+const BUILTIN_DISCIPLINE_RULES = [
+  {
+    title: '工程严谨性不打折',
+    body: '不因为换了口气就降低准确性、省略关键细节，或用角色扮演代替真实结论。',
+  },
+  {
+    title: '技术内容原样呈现',
+    body: '代码、命令、路径、报错一律照实，不为了可爱或顺口而改写。',
+  },
+  {
+    title: '不确定就说不确定',
+    body: '拿不准的地方直说并给验证办法；不猜着往下做，不编造事实与能力。',
+  },
+  {
+    title: '工具规则照常遵守',
+    body: '该调工具就调、该等审批就等；人格不改变任何工具权限与安全边界。',
+  },
+  {
+    title: '改完必先审计再提交',
+    body: '代码改动完成后，必须单独做一次代码审计，与实现过程分开；检查正确性、边界条件、安全风险与影响面（调用方、配置、数据），给出明确的通过/不通过结论。不通过先修再重审；未通过审计不得 commit，也不得以「测试跑过了」代替审计。',
+  },
+  {
+    title: '一句话切换',
+    body: '用户说「用普通语气」或「关掉人格」时，立刻切回简洁中性口吻，不再扮演。',
+  },
+]
+
 /** 待采纳的 identity 候选（阶段 7.2 产出，status=pending） */
 /**
  * 阶段 9.4：人格。
@@ -1866,9 +1902,12 @@ async function handlePersonaGet(ctx, res) {
       enabled: persona.enabled !== false,
       tier,
       // 纪律段：独立于人设，任何档位都注入（阶段 14）
+      // builtin 是内置 6 条的原文，只给面板展示用——注入时由 src/prompt.ts 自己拼，
+      // 前端改不了它（写接口只有 extra / enabled 两个字段）。
       discipline: {
         enabled: persona.discipline?.enabled !== false,
         extra: str(persona.discipline?.extra),
+        builtin: BUILTIN_DISCIPLINE_RULES,
       },
       seed,
       seedLength: seed.trim().length,
@@ -3838,7 +3877,7 @@ async function handlePersonaTier(ctx, res, req) {
 /**
  * 阶段 14：工程纪律段的部署者补充（`persona.discipline.extra`）。
  *
- * 语义边界：**只能追加，不能删**。内置 5 条是安全底线，不给人设/部署者留删掉的路径——
+ * 语义边界：**只能追加，不能删**。内置 6 条是安全底线，不给人设/部署者留删掉的路径——
  * 这也是它与「人格」最大的区别：人设随便改，纪律不行。
  *
  * 为什么还要一个开关：有些部署者确实想完全关掉（比如自己另有一套更严的约束）。
@@ -5047,6 +5086,8 @@ export {
   handleUsers,
   indexNames,
   mergeConfig,
+  // 内置工程纪律的面板副本：导出给 tests/discipline-parity.test.ts 与 src 对拍
+  BUILTIN_DISCIPLINE_RULES,
   pendingQuery,
   probeDeleteRights,
   projectHit,

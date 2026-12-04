@@ -248,7 +248,8 @@ window.__ModuleLoader__.load({
       personaDisciplineHint: '独立于人格，任何档位都注入；换角色不会丢',
       personaDisciplineOffHint: '已关闭——不编造 / 报错原样贴 这些约束将只依赖人设自述（不建议）',
       personaDisciplineEnabled: '启用工程纪律段',
-      personaDisciplineBuiltin: '内置 5 条（不可删）：工程严谨性不打折 · 技术内容原样呈现 · 不确定就说不确定 · 工具规则照常遵守 · 一句话切普通语气',
+      personaDisciplineBuiltin: '内置 6 条（不可删）：工程严谨性不打折 · 技术内容原样呈现 · 不确定就说不确定 · 工具规则照常遵守 · 改完必先审计再提交 · 一句话切普通语气',
+      personaDisciplineBuiltinToggle: '（点开看原文）',
       personaDisciplinePlaceholder: '在这里补充团队自己的约束（只能追加，不能删内置条目）',
       personaDisciplineSave: '保存补充',
       personaDisciplineDone: '已保存，下一轮生效',
@@ -673,7 +674,8 @@ window.__ModuleLoader__.load({
       personaDisciplineHint: 'Independent of persona; always injected regardless of tier',
       personaDisciplineOffHint: 'Disabled — constraints like "never fabricate / quote errors verbatim" now rely on the persona text alone (not advised)',
       personaDisciplineEnabled: 'Enable discipline section',
-      personaDisciplineBuiltin: '5 built-in rules (cannot be removed): rigor · verbatim technical content · say when unsure · tool rules · instant tone switch',
+      personaDisciplineBuiltin: '6 built-in rules (cannot be removed): rigor · verbatim technical content · say when unsure · tool rules · audit before commit · instant tone switch',
+      personaDisciplineBuiltinToggle: ' (click to read the exact text)',
       personaDisciplinePlaceholder: 'Add your own constraints here (append-only; built-ins cannot be removed)',
       personaDisciplineSave: 'Save',
       personaDisciplineDone: 'Saved; applies next turn',
@@ -5398,7 +5400,7 @@ window.__ModuleLoader__.load({
           .finally(() => setCreateBusy(false))
       }
 
-      /** 阶段 14：保存工程纪律的补充。只追加，内置 5 条服务端锁死 */
+      /** 阶段 14：保存工程纪律的补充。只追加，内置 6 条服务端锁死 */
       const saveDiscipline = () => {
         if (discBusy) return
         setDiscBusy(true)
@@ -5507,6 +5509,8 @@ window.__ModuleLoader__.load({
       // （2026-11-20 实测踩到）。派生值 + load 后清空草稿是安全写法。
       const discExtraValue = discDraft ?? (typeof data.discipline?.extra === 'string' ? data.discipline.extra : '')
       const discEnabledValue = discEnabledDraft ?? (data.discipline?.enabled !== false)
+      // 内置 6 条的原文（服务端给过来，前端只读展示）：卡片里展开就能看到实际注入什么
+      const builtinRules = Array.isArray(data.discipline?.builtin) ? data.discipline.builtin : []
       const seed = typeof data.seed === 'string' ? data.seed : ''
       // 预览显示「当前档位实际注入的文本」（后端渲染好给过来）：
       // 原始 seed 里有 frontmatter 和 <!-- lite:skip --> 标记，那对用户没有意义，
@@ -5804,8 +5808,19 @@ window.__ModuleLoader__.load({
               onChange: (event) => setDiscEnabledDraft(event.target.checked),
             }),
             t('personaDisciplineEnabled')),
-          h('div', { style: { ...S.muted, fontSize: 11.5, marginBottom: 8, lineHeight: 1.7 } },
-            t('personaDisciplineBuiltin')),
+          builtinRules.length === 0
+            // 老面板 / 接口异常时退回原来那一行摘要：拿不到原文也不能白屏
+            ? h('div', { style: { ...S.muted, fontSize: 11.5, marginBottom: 8, lineHeight: 1.7 } },
+                t('personaDisciplineBuiltin'))
+            // 用 <details>：默认收起不占版面，点开就是真正注入的那 5 条原文（只读）
+            : h('details', { style: { ...S.muted, fontSize: 11.5, marginBottom: 8, lineHeight: 1.7 } },
+                h('summary', { style: { cursor: 'pointer' } },
+                  t('personaDisciplineBuiltin'),
+                  h('span', { style: { marginLeft: 4, opacity: 0.75 } }, t('personaDisciplineBuiltinToggle'))),
+                h('ul', { style: { margin: '6px 0 0', paddingLeft: 18 } },
+                  builtinRules.map((rule, index) => h('li', { key: index, style: { marginBottom: 4 } },
+                    h('b', null, rule.title),
+                    `：${rule.body}`)))),
           h('textarea', {
             value: discExtraValue,
             rows: 3,

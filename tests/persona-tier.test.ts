@@ -117,10 +117,11 @@ describe('buildPersonaSection：接入档位', () => {
 })
 
 describe('buildDisciplineSection：工程纪律段', () => {
-  test('默认开：内置五条都在', () => {
+  test('默认开：内置条目都在', () => {
     const out = buildDisciplineSection(true)
     assert.match(out, /工程纪律/)
     assert.match(out, /不编造事实与能力/)
+    assert.match(out, /改完必先审计再提交/)
     assert.match(out, /一句话切换/)
     assert.equal(out, PERSONA_DISCIPLINE_PROMPT)
   })
