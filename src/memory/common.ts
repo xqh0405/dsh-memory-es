@@ -72,6 +72,9 @@ export function assertWriteAllowed(deps: { writeMode?: WriteMode }, where: strin
 export interface OwnedDoc {
   id: string
   source: Record<string, unknown>
+  /** 阶段 45：读取时刻的并发令牌，写回时原样传给 `ifSeqNo`/`ifPrimaryTerm` */
+  seqNo?: number
+  primaryTerm?: number
 }
 
 /** 个人索引名：全仓库唯一的拼法 */
@@ -113,7 +116,7 @@ export async function loadOwnedDoc(deps: MemoryStoreDeps, memoryId: string): Pro
   const id = (memoryId ?? '').trim()
   if (id === '') throw new Error('memory_id 不能为空')
 
-  let doc: { id: string; source: Record<string, unknown> }
+  let doc: { id: string; source: Record<string, unknown>; seqNo?: number; primaryTerm?: number }
   try {
     doc = await deps.reader.get(personalIndexFor(deps.personalPrefix, deps.userId), id, {
       signal: deps.signal,
@@ -125,7 +128,12 @@ export async function loadOwnedDoc(deps: MemoryStoreDeps, memoryId: string): Pro
     throw err
   }
   assertDocOwner(doc.source, deps.userId)
-  return { id: doc.id, source: doc.source }
+  return {
+    id: doc.id,
+    source: doc.source,
+    ...(typeof doc.seqNo === 'number' ? { seqNo: doc.seqNo } : {}),
+    ...(typeof doc.primaryTerm === 'number' ? { primaryTerm: doc.primaryTerm } : {}),
+  }
 }
 
 /** 统一的时间戳写法：ES 的 date 字段收 ISO 字符串 */

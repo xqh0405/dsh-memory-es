@@ -38,6 +38,11 @@ interface FakeState {
   /** 非 null = 写入请求返回这个错误 */
   failWrite: { status: number; type: string } | null
   failSearch: { status: number; type: string } | null
+  /**
+   * 阶段 45：前 N 次「按 id 回读」故意返回错误的 sha，用来复现
+   * 「写成功但库里不是这一版」。0 = 正常回显。
+   */
+  corruptReads: number
 }
 
 async function startSaveFake(state: Partial<FakeState> = {}): Promise<{
@@ -45,9 +50,31 @@ async function startSaveFake(state: Partial<FakeState> = {}): Promise<{
   state: FakeState
   written: Record<string, unknown>[]
 }> {
-  const resolved: FakeState = { duplicate: null, failWrite: null, failSearch: null, ...state }
+  const resolved: FakeState = { duplicate: null, failWrite: null, failSearch: null, corruptReads: 0, ...state }
   const written: Record<string, unknown>[] = []
   const fake = await startFakeEs((req, res) => {
+    // 阶段 45：写后回读走 GET；fake 从「已写入的 doc」里回显，可被 corruptReads 篡改
+    if (req.method === 'GET' && req.path.includes('/_doc/')) {
+      const match = /\/_doc\/([^/?]+)/.exec(req.path)
+      const id = match ? decodeURIComponent(match[1]) : ''
+      const found = [...written].reverse().find((doc) => doc.memory_id === id)
+      if (!found) {
+        sendJson(res, 404, { _index: 'personal_memory_xqh', _id: id, found: false })
+        return
+      }
+      if (resolved.corruptReads > 0) {
+        resolved.corruptReads -= 1
+        sendJson(res, 200, {
+          _index: 'personal_memory_xqh',
+          _id: id,
+          found: true,
+          _source: { ...found, content_sha256: 'corrupted-sha' },
+        })
+        return
+      }
+      sendJson(res, 200, { _index: 'personal_memory_xqh', _id: id, found: true, _source: found })
+      return
+    }
     if (req.path.includes('/_search')) {
       if (resolved.failSearch) {
         sendEsError(res, resolved.failSearch.status, resolved.failSearch.type, 'search boom')
@@ -123,11 +150,35 @@ describe('buildMemoryDoc（纯函数）', () => {
     assert.equal(built.doc.domain, 'lottery-cloud', '缺省 domain 取配置')
     assert.equal(built.doc.created_at, NOW.toISOString())
     assert.equal(built.doc.updated_at, NOW.toISOString())
+    // 阶段 49：两条时间轴。缺省 valid_from = 记录时刻，等价于旧行为
+    assert.equal(built.doc.recorded_at, NOW.toISOString(), '事务时间 = 写入时刻')
+    assert.equal(built.doc.valid_from, NOW.toISOString(), '缺省 valid_from = 记录时刻')
     assert.equal(built.doc.content, '  北单中断开奖要同时写 win_price 和 practical  ', '原文照存')
     assert.equal(built.doc.content_exact, built.doc.content, '标识符字段与正文同源（standard 分词副本）')
     assert.equal(built.doc.importance, 'normal', '缺省 normal：没有信号时排序不偏')
     assert.equal(built.contentSha256, sha256Hex(normalizeContent('  北单中断开奖要同时写 win_price 和 practical  ')))
     assert.deepEqual(built.doc.embedding, VECTOR)
+  })
+
+  test('valid_from：显式给值时用给定值（事实成立时间可以早于记录时间）', () => {
+    const built = buildMemoryDoc(
+      { content: '用户从 2024 年起就要求先给结论', valid_from: '2024-03-01' },
+      { userId: 'xqh', personalPrefix: 'personal_memory_', defaultDomain: 'd' },
+      { now: NOW, memoryId: FIXED_ID, embedding: null },
+    )
+    assert.equal(built.doc.valid_from, new Date('2024-03-01').toISOString())
+    assert.equal(built.doc.recorded_at, NOW.toISOString(), '记录时间仍是写入时刻，不被 valid_from 改')
+  })
+
+  test('valid_from 非法 → 直接拒绝，不静默回落到写入时刻', () => {
+    assert.throws(
+      () => buildMemoryDoc(
+        { content: 'x', valid_from: '2024-13-40' },
+        { userId: 'xqh', personalPrefix: 'personal_memory_', defaultDomain: 'd' },
+        { now: NOW, memoryId: FIXED_ID, embedding: null },
+      ),
+      /valid_from/,
+    )
   })
 
   // 2026-11-10 审查 G5：旧版 status 恒为 'active'，于是模型一句
@@ -432,6 +483,7 @@ describe('defineSaveTool', () => {
       'privacy',
       'ttl_days',
       'valence',
+      'valid_from',
     ])
     assert.equal(JSON.stringify(def.parameters).includes('user_id'), false)
     assert.match(def.description, /memory_save|记忆/)
@@ -649,6 +701,16 @@ describe('阶段 38：并发写入的幂等补偿', () => {
         return
       }
       const match = /^\/[^/]+\/_doc\/([^/?]+)/.exec(req.path)
+      if (match !== null && req.method === 'GET') {
+        const id = decodeURIComponent(match[1] ?? '')
+        const found = docs.get(id)
+        if (!found) {
+          sendJson(res, 404, { _index: 'x', _id: id, found: false })
+          return
+        }
+        sendJson(res, 200, { _index: 'x', _id: id, found: true, _source: found })
+        return
+      }
       if (match !== null && req.method === 'DELETE') {
         const id = decodeURIComponent(match[1] ?? '')
         if (!docs.has(id)) {
@@ -717,6 +779,59 @@ describe('阶段 38：并发写入的幂等补偿', () => {
         saveMemory(deps, { content: '内容乙' }),
       ])
       assert.equal(docs.size, 2, `shas=${shas.join(',')} docs=${[...docs.keys()].join(',')} writes=${writes.join(' | ')}`)
+    } finally {
+      await fake.close()
+    }
+  })
+})
+
+describe('阶段 45：写后回读', () => {
+  test('回读一致：不出现 read_back 字段（正常路径不增加回执噪音）', async () => {
+    const { fake } = await startSaveFake()
+    try {
+      const def = defineSaveTool(makeDeps(fake))
+      const value = (await def.execute({ content: '回读一致' }, EXEC)) as Record<string, unknown>
+      assert.equal('read_back' in value, false)
+    } finally {
+      await fake.close()
+    }
+  })
+
+  test('第一次回读不一致 → 重写一次并确认，read_back=retried', async () => {
+    const { fake, written } = await startSaveFake({ corruptReads: 1 })
+    try {
+      const def = defineSaveTool(makeDeps(fake))
+      const value = (await def.execute({ content: '回读重试' }, EXEC)) as Record<string, unknown>
+      assert.equal(value.read_back, 'retried')
+      assert.equal(written.length, 2, '第一次不一致时必须重写一次')
+    } finally {
+      await fake.close()
+    }
+  })
+
+  test('重写后仍不一致 → read_back=failed，但 status 仍是 created（写入已生效）', async () => {
+    const { fake } = await startSaveFake({ corruptReads: 2 })
+    try {
+      const def = defineSaveTool(makeDeps(fake))
+      const value = (await def.execute({ content: '回读失败' }, EXEC)) as Record<string, unknown>
+      assert.equal(value.read_back, 'failed')
+      assert.equal(value.status, 'created', '回读失败不等于写入失败')
+      assert.match(String(value.text), /回读不一致/)
+    } finally {
+      await fake.close()
+    }
+  })
+
+  test('读端点没有 get 能力 → 视为不可用：不重写、也不报 failed', async () => {
+    const { fake, written } = await startSaveFake()
+    try {
+      const deps = makeDeps(fake)
+      // 老调用点 / 只读账号可能没有单文档读能力：此时回读应当静默跳过
+      deps.reader = { search: deps.reader.search.bind(deps.reader) }
+      const result = await saveMemory(deps, { content: '读端点不可用' })
+      assert.equal(result.status, 'created')
+      assert.equal('read_back' in result, false)
+      assert.equal(written.length, 1, '不可用不能触发重写')
     } finally {
       await fake.close()
     }

@@ -85,6 +85,8 @@ interface ModeResult {
   baseSent: number
   /** 证据链：命中条目能否按 memory_id 回源到 content_exact（可回源 = 能核对原文） */
   resolvable: number
+  /** 每条 query 的端到端检索耗时（ms）；对外报 p50/p95 用，不参与准确率 */
+  latencies: number[]
   byTag: Record<string, { total: number; r5: number }>
 }
 
@@ -124,11 +126,14 @@ async function runMode(
     verbatimTotal: 0,
     baseSent: 0,
     resolvable: 0,
+    latencies: [],
     byTag: Object.fromEntries(TAGS.map((t) => [t, { total: 0, r5: 0 }])),
   }
 
   for (const row of rows) {
+    const startedAt = performance.now()
     const res = await searchMemories(deps, { query: row.query, scope: 'both', limit })
+    result.latencies.push(performance.now() - startedAt)
     const unanswerable = row.gold_ids.length === 0
     if (unanswerable) {
       // 弃答档：返回任何命中都算「误命中」
@@ -164,6 +169,14 @@ async function runMode(
     }
   }
   return result
+}
+
+/** 最近秩百分位：样本少时也不插值，报的是「真实出现过的耗时」 */
+function percentile(values: readonly number[], p: number): number {
+  if (values.length === 0) return 0
+  const sorted = [...values].sort((a, b) => a - b)
+  const index = Math.min(sorted.length - 1, Math.max(0, Math.ceil((p / 100) * sorted.length) - 1))
+  return sorted[index]!
 }
 
 function pct(n: number, d: number): string {
@@ -226,7 +239,7 @@ async function main() {
 
   console.log(`gold-set：${opts.gold}（${rows.length} 条；可答 ${rows.filter((r) => r.gold_ids.length > 0).length}、弃答 ${rows.filter((r) => r.gold_ids.length === 0).length}）`)
   console.log(`配置：${opts.config}  索引：${cfg.personalPrefix}${cfg.userId} + ${cfg.teamIndex}\n`)
-  const header = ['模式', 'R@5', 'MRR', '专名R@5', '缩写R@5', '时间R@5', '弃答误命中', '逐字率', '保地基', '证据链']
+  const header = ['模式', 'R@5', 'MRR', '专名R@5', '缩写R@5', '时间R@5', '弃答误命中', '逐字率', '保地基', '证据链', 'p50ms', 'p95ms']
   const lines = results.map((r) => [
     r.mode,
     pct(r.r5, r.answerable),
@@ -238,6 +251,8 @@ async function main() {
     pct(r.verbatim, r.verbatimTotal),
     pct(r.baseSent, r.verbatimTotal),
     pct(r.resolvable, r.verbatimTotal),
+    percentile(r.latencies, 50).toFixed(0),
+    percentile(r.latencies, 95).toFixed(0),
   ])
   const widths = header.map((h, i) => Math.max(h.length * 2, ...lines.map((l) => (l[i] ?? '').length)))
   const pad = (s: string, w: number): string => s + ' '.repeat(Math.max(0, w - s.length))
@@ -246,6 +261,7 @@ async function main() {
   for (const line of lines) console.log(line.map((c, i) => pad(c ?? '', widths[i]!)).join('  '))
 
   if (opts.json !== '') {
+    // 落盘时把逐条耗时一起带上：README 的 p50/p95 要能被别人按同一份数据复算
     writeFileSync(opts.json, `${JSON.stringify({ gold: opts.gold, results }, null, 2)}\n`, 'utf8')
     console.log(`\n已写入：${opts.json}`)
   }

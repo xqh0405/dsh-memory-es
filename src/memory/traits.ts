@@ -14,7 +14,7 @@
 
 import { defineTool } from '@deepseek-ai/dsh-tools'
 
-import { knnBody } from '../es/dsl.ts'
+import { buildFilters, knnBody } from '../es/dsl.ts'
 import type { EsClient } from '../es/http.ts'
 import { formatEsError } from '../es/http.ts'
 import { normalizeContent, sha256Hex } from '../fragment.ts'
@@ -264,7 +264,6 @@ export async function collectTraitSources(
   days: number,
 ): Promise<TraitSource[]> {
   const now = deps.now?.() ?? new Date()
-  const since = new Date(now.getTime() - days * 86_400_000).toISOString()
   const index = personalIndexFor(deps.personalPrefix, deps.userId)
   const res = await deps.reader.search(index, {
     size: TRAITS_MAX_SOURCE,
@@ -273,8 +272,8 @@ export async function collectTraitSources(
     query: {
       bool: {
         filter: [
-          { term: { status: 'active' } },
-          { range: { updated_at: { gte: since } } },
+          // 阶段 48：可见性统一走 buildFilters（status + 失效兜底），时间窗一起交给它算
+          ...buildFilters({ status: 'active', updatedWithinDays: days, now }),
         ],
         must_not: [
           // identity / persona / journal 都不是「发生过什么」的素材：

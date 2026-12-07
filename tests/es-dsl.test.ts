@@ -161,13 +161,24 @@ describe('阶段 13：as-of 过滤', () => {
     assert.match(text, /"expires_at":\{"lt":"2026-10-01T00:00:00.000Z"\}/)
   })
 
-  test('传 asOf 时加 created_at <= 该时间点（且不动其它过滤）', () => {
+  test('传 asOf 时 valid_from 优先、缺失回落 created_at（阶段 49 双时态）', () => {
     const at = new Date('2026-10-01T00:00:00.000Z')
     const filters = buildFilters({ asOf: at })
-    const range = filters.find((f) => 'range' in f && 'created_at' in (f as { range: Record<string, unknown> }).range)
-    assert.ok(range !== undefined, `没生成 created_at 过滤：${JSON.stringify(filters)}`)
-    const created = (range as { range: { created_at: { lte: string } } }).range.created_at
-    assert.equal(created.lte, at.toISOString())
+    const branch = filters.find((f) => {
+      if (!('bool' in f)) return false
+      const b = (f as { bool: { should?: unknown[] } }).bool
+      return Array.isArray(b.should)
+    }) as { bool: { should: unknown[]; minimum_should_match?: number } } | undefined
+    assert.ok(branch !== undefined, `没生成 as_of 双分支：${JSON.stringify(filters)}`)
+    assert.equal(branch.bool.minimum_should_match, 1)
+    assert.deepEqual(branch.bool.should[0], { range: { valid_from: { lte: at.toISOString() } } })
+    // 老数据没有 valid_from：必须靠 must_not exists 回落 created_at，否则老条目会被整库漏掉
+    assert.deepEqual(branch.bool.should[1], {
+      bool: {
+        must_not: [{ exists: { field: 'valid_from' } }],
+        filter: [{ range: { created_at: { lte: at.toISOString() } } }],
+      },
+    })
     // status=active 仍在（as_of 不能把状态过滤顶掉）
     assert.ok(filters.some((f) => 'term' in f && (f as { term: Record<string, string> }).term.status === 'active'))
   })

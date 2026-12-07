@@ -23,7 +23,7 @@ import { zstdDecompressSync } from 'node:zlib'
 
 import { defineTool } from '@deepseek-ai/dsh-tools'
 
-import { knnBody } from '../es/dsl.ts'
+import { buildFilters, knnBody } from '../es/dsl.ts'
 import type { EsClient } from '../es/http.ts'
 import { normalizeContent, sha256Hex } from '../fragment.ts'
 import { checkAdmission } from './admission.ts'
@@ -454,8 +454,8 @@ export async function loadActivePersona(deps: PersonaDeps, max = 12): Promise<st
     query: {
       bool: {
         filter: [
-          { term: { status: 'active' } },
-          { term: { memory_type: PERSONA_MEMORY_TYPE } },
+          // 阶段 48：可见性统一走 buildFilters；人格条目同样要挡住已失效（valid_until）的版本
+          ...buildFilters({ status: 'active', memory_type: PERSONA_MEMORY_TYPE }),
         ],
       },
     },

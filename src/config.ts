@@ -420,7 +420,7 @@ export const Config: z<ConfigType> = z.object({
    */
   localModels: z.object({
     baseUrl: z.string().default('')
-      .description('内网推理网关（OpenAI 兼容），例 http://192.168.50.127:8080/v1；留空 = 全部能力未配置。'),
+      .description('内网推理网关（OpenAI 兼容），例 http://<内网推理网关>:8080/v1；留空 = 全部能力未配置。'),
     apiKeyEnv: z.string().default('')
       .description('凭据引用名（DSH credential-ref，从 $DSH_HOME/.credentials.yaml 读，不读 OS 环境变量）；留空 = 网关不鉴权。'),
   }).default({}),

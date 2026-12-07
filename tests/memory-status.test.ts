@@ -27,13 +27,27 @@ interface State {
   updates: Array<{ id: string; patch: Record<string, unknown> }>
   /** 让 ES 对 update 返回 noop（值本来就一样） */
   noop: boolean
+  /**
+   * 阶段 45：每个文档的假 `_seq_no`。
+   *
+   * get 返回它、update 写成功后自增；带 `if_seq_no` 且不一致时回 409——
+   * 这样「读完之后被别人改过」的并发窗口可以在单测里稳定复现。
+   */
+  seqNos: Record<string, number>
+  /** 每次 update 收到的 if_seq_no（null = 没带），用来断言「该带的时候真带了」 */
+  ifSeqNos: Array<string | null>
 }
 
-async function startStateFake(initial: Record<string, Record<string, unknown>>, options: { noop?: boolean } = {}) {
-  const state: State = { docs: { ...initial }, updates: [], noop: options.noop ?? false }
+async function startStateFake(
+  initial: Record<string, Record<string, unknown>>,
+  options: { noop?: boolean; bumpAfterGet?: boolean } = {},
+) {
+  const state: State = { docs: { ...initial }, updates: [], noop: options.noop ?? false, seqNos: {}, ifSeqNos: [] }
   const fake = await startFakeEs((req, res) => {
-    const docGet = /^\/[^/]+\/_doc\/([^/?]+)/.exec(req.path)
-    const docUpdate = /^\/[^/]+\/_update\/([^/?]+)/.exec(req.path)
+    const [rawPath, query = ''] = req.path.split('?')
+    const params = new URLSearchParams(query)
+    const docGet = /^\/[^/]+\/_doc\/([^/?]+)/.exec(rawPath)
+    const docUpdate = /^\/[^/]+\/_update\/([^/?]+)/.exec(rawPath)
     if (docGet) {
       const id = decodeURIComponent(docGet[1])
       const source = state.docs[id]
@@ -41,11 +55,28 @@ async function startStateFake(initial: Record<string, Record<string, unknown>>, 
         sendJson(res, 404, { _index: INDEX, _id: id, found: false })
         return
       }
-      sendJson(res, 200, { _index: INDEX, _id: id, found: true, _source: source })
+      const seqNo = state.seqNos[id] ?? 0
+      sendJson(res, 200, {
+        _index: INDEX,
+        _id: id,
+        found: true,
+        _source: source,
+        _seq_no: seqNo,
+        _primary_term: 1,
+      })
+      // 模拟「读完之后、写之前被别人改了一版」：响应里给旧 seq_no，服务端状态已经前进
+      if (options.bumpAfterGet) state.seqNos[id] = seqNo + 1
       return
     }
     if (docUpdate) {
       const id = decodeURIComponent(docUpdate[1])
+      // 乐观锁：只有带 if_seq_no 时才校验，没带就是普通覆盖（与旧行为一致）
+      const conditional = params.get('if_seq_no')
+      state.ifSeqNos.push(conditional)
+      if (conditional !== null && Number(conditional) !== (state.seqNos[id] ?? 0)) {
+        sendEsError(res, 409, 'version_conflict_engine_exception', `[${id}]: version conflict`)
+        return
+      }
       const patch = (JSON.parse(req.body) as { doc: Record<string, unknown> }).doc
       state.updates.push({ id, patch })
       const current = state.docs[id]
@@ -58,6 +89,7 @@ async function startStateFake(initial: Record<string, Record<string, unknown>>, 
         return
       }
       state.docs[id] = { ...current, ...patch }
+      state.seqNos[id] = (state.seqNos[id] ?? 0) + 1
       sendJson(res, 200, { _id: id, result: 'updated' })
       return
     }
@@ -412,6 +444,7 @@ describe('updateStatus', () => {
       const parameters = def.parameters as { properties: Record<string, unknown> }
       assert.deepEqual(Object.keys(parameters.properties).sort(), [
         'action',
+        'expected_revision',
         'memory_id',
         'reason',
         'replacement_memory_id',
@@ -535,6 +568,71 @@ describe('阶段 13：forget_reason 失效原因留痕', () => {
       await updateStatus(h.deps, { memory_id: 'gone', action: 'restore' })
       assert.equal(h.state.updates[0]?.patch.forget_reason, null)
       assert.equal(h.state.updates[0]?.patch.status, 'active')
+    } finally {
+      await h.fake.close()
+    }
+  })
+})
+
+describe('阶段 45：乐观锁 expected_revision', () => {
+  test('不传 expected_revision：行为与旧版一致（不带 if_seq_no 也照常写）', async () => {
+    const h = await startStateFake({ a: doc('a') })
+    try {
+      const result = await updateStatus(h.deps, { memory_id: 'a', action: 'expire' })
+      assert.equal(result.changed, true)
+      assert.equal(h.state.updates.length, 1)
+    } finally {
+      await h.fake.close()
+    }
+  })
+
+  test('传对 revision：写入成功，且请求确实带了 if_seq_no', async () => {
+    const h = await startStateFake({ a: doc('a') })
+    try {
+      const result = await updateStatus(h.deps, { memory_id: 'a', action: 'expire', expected_revision: 0 })
+      assert.equal(result.changed, true)
+      assert.equal(h.state.updates.length, 1)
+      assert.deepEqual(h.state.ifSeqNos, ['0'], '启用乐观锁时必须带 if_seq_no')
+    } finally {
+      await h.fake.close()
+    }
+  })
+
+  test('传错 revision：抛版本冲突，且一个字段都没写', async () => {
+    const h = await startStateFake({ a: doc('a') })
+    try {
+      await assert.rejects(
+        updateStatus(h.deps, { memory_id: 'a', action: 'expire', expected_revision: 9 }),
+        /版本冲突/,
+      )
+      assert.equal(h.state.updates.length, 0, '冲突时不能落下任何写入')
+    } finally {
+      await h.fake.close()
+    }
+  })
+
+  test('读完之后被改（seq_no 前进）：写时 409，报版本冲突且不覆盖', async () => {
+    // 读到 revision=0，但响应发出的同时服务端已经前进到 1：写回时带 if_seq_no=0 必须 409
+    const h = await startStateFake({ a: doc('a') }, { bumpAfterGet: true })
+    try {
+      await assert.rejects(
+        updateStatus(h.deps, { memory_id: 'a', action: 'expire', expected_revision: 0 }),
+        /版本冲突/,
+      )
+      assert.equal(h.state.updates.length, 0, '409 之后不能有任何写入')
+    } finally {
+      await h.fake.close()
+    }
+  })
+
+  test('expected_revision 不是非负整数：直接拒绝，不打请求', async () => {
+    const h = await startStateFake({ a: doc('a') })
+    try {
+      await assert.rejects(
+        updateStatus(h.deps, { memory_id: 'a', action: 'expire', expected_revision: -1 }),
+        /非负整数/,
+      )
+      assert.equal(h.state.updates.length, 0)
     } finally {
       await h.fake.close()
     }

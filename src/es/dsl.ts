@@ -36,7 +36,14 @@ export interface EsExistsFilter {
 
 /** `must_not` 里可以放任意过滤（阶段 3 用它表达「字段不存在」「未过期」） */
 export interface EsBoolFilter {
-  bool: { must_not: EsFilter[] }
+  bool: {
+    must_not?: EsFilter[]
+    /** 阶段 49：`as_of` 要「valid_from 命中 或 老数据回落 created_at」，需要 should 分支 */
+    should?: EsFilter[]
+    /** 阶段 49：should 分支的命中门槛（1 = 任一命中） */
+    minimum_should_match?: number
+    filter?: EsFilter[]
+  }
 }
 
 export type EsFilter = EsTermFilter | EsTermsFilter | EsRangeFilter | EsExistsFilter | EsBoolFilter
@@ -188,9 +195,31 @@ export function buildFilters(options: MetaFilterOptions = {}): EsFilter[] {
   pushValueFilter(filters, 'review_state', options.review_state ?? null)
 
   if (options.asOf !== undefined && options.asOf !== null) {
-    // 字段名按索引给（个人 created_at / 团队 source_created_at）：写错不会报错，只会查空。
-    const field = options.asOfField ?? 'created_at'
-    filters.push({ range: { [field]: { lte: options.asOf.toISOString() } } })
+    const at = options.asOf.toISOString()
+    if (options.asOfField === undefined) {
+      // 阶段 49：个人索引有两条时间轴，`valid_from` 优先（事实成立时间），
+      // 缺失时回落 `created_at`（老数据只有这一个字段，语义等同记录时刻）。
+      // 为什么用 should 而不是直接 range：`valid_from` 是新字段，老文档没有它；
+      // 直接 range 会把老文档全部漏掉，而 `must_not exists` 分支正是为它们兜底。
+      // 注意：ES 对未映射字段的 range 返回 0 条、不报错——所以迁移前也不会炸，只是走回落分支。
+      filters.push({
+        bool: {
+          should: [
+            { range: { valid_from: { lte: at } } },
+            {
+              bool: {
+                must_not: [{ exists: { field: 'valid_from' } }],
+                filter: [{ range: { created_at: { lte: at } } }],
+              },
+            },
+          ],
+          minimum_should_match: 1,
+        },
+      })
+    } else {
+      // 字段名按索引给（团队索引只有 source_created_at）：写错不会报错，只会查空。
+      filters.push({ range: { [options.asOfField]: { lte: at } } })
+    }
   }
   if (options.updatedWithinDays !== undefined) {
     assertPositiveInt(options.updatedWithinDays, 'updatedWithinDays')

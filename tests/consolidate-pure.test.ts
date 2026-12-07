@@ -90,6 +90,38 @@ describe('scanSensitive', () => {
     assert.deepEqual(Object.keys(hit).sort(), ['end', 'kind', 'note', 'start'])
     assert.equal(text.slice(hit.start, hit.end).startsWith('LTAI'), true)
   })
+
+  test('SSH remote 的 user@host 不判邮箱（2026-12-07 误杀回归）', () => {
+    // 实测两条项目克隆记录因 origin 是 ssh://git@ssh.xqh1314.com:2233 被判 email 而 blocked
+    const sshCases = [
+      'origin=ssh://git@ssh.xqh1314.com:2233/lottery/lottery-cloud.git',
+      '子模块已从 ssh://git@ssh.xqh1314.com:2233/lottery/lottery-dependencies.git 拉取',
+      'remote 用 git@github.com:qxh/dsh-memory-es.git 即可',
+    ]
+    for (const text of sshCases) {
+      assert.equal(
+        scanSensitive(text).some((hit) => hit.kind === 'email'),
+        false,
+        `SSH remote 不该判邮箱：${text}`,
+      )
+    }
+    // 真邮箱仍然要拦：不能被这条排除顺手放行
+    const emailCases = [
+      '联系 xqh@gmail.com 处理',
+      '提交身份 xqh@qq.com',
+      // 非 ssh:// 前缀、且不是 git 系账号 → 仍按邮箱拦
+      'root@ssh.xqh1314.com:2233 是面板入口',
+      // git 账号但后面不是冒号（不是 scp 语法）→ 仍按邮箱拦，宁可多报
+      'git@ssh.xqh1314.com 这个账号要禁用',
+    ]
+    for (const text of emailCases) {
+      assert.equal(
+        scanSensitive(text).some((hit) => hit.kind === 'email'),
+        true,
+        `真邮箱应当命中：${text}`,
+      )
+    }
+  })
 })
 
 describe('stripPersonalContext', () => {

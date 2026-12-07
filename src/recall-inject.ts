@@ -21,6 +21,7 @@
 import { join } from 'node:path'
 
 import { EsError } from './es/http.ts'
+import { buildFilters } from './es/dsl.ts'
 import type { Projected } from './fragment.ts'
 import { NON_FACT_MEMORY_TYPES } from './memory/common.ts'
 import { dshMemoryDataDir } from './sessions.ts'
@@ -261,22 +262,32 @@ export const PINNED_FETCH_SIZE = 64
  * 真正的优先级仍由进程内 `normalizePinnedHits` 按 importance 排（ES 里 importance 是
  * keyword，按它排只会得到字典序，见 IMPORTANCE_ORDER 的说明）。
  */
+/**
+ * pinned 段的查询条件（**注入与计数共用这一份**）。
+ *
+ * 阶段 48：把 `status: 'active'` 换成 `buildFilters`，让「已过期 / 已撤销但 status 仍是 active」
+ * 的条目也被挡住——`valid_until` 是阶段 39 才加的，手写 status 等于让每条路径自己记得失效语义。
+ * 同时把 must_not 一并收进来，避免 countPinned 与注入段两处各写一份、慢慢漂移。
+ */
+export function pinnedQuery(): Record<string, unknown> {
+  return {
+    bool: {
+      filter: [{ term: { pinned: true } }, ...buildFilters({ status: 'active' })],
+      // 排除「非事实」三类（2026-11-10 审查 #14）：检索段一直按 NON_FACT_MEMORY_TYPES
+      // 排除 identity/persona/journal（自述/人格/日记会挤占事实召回），pinned 段若绕过它，
+      // 被 pin 的未审核自述就能每轮注入。两段口径必须一致。
+      // ⚠️ 第二道闸在 save：memory_save(identity) 只落 pending，这里过滤 status=active，
+      // 两道一起才堵死「未审核自述被 pin 后注入」。
+      must_not: [{ terms: { memory_type: [...NON_FACT_MEMORY_TYPES] } }],
+    },
+  }
+}
+
 export function pinnedSearchBody(size: number): Record<string, unknown> {
   return {
     size,
     _source: ['memory_id', 'content', 'summary', 'memory_type', 'domain', 'importance', 'updated_at'],
-    query: {
-      bool: {
-        filter: [{ term: { pinned: true } }, { term: { status: 'active' } }],
-        // 排除「非事实」三类（2026-11-10 审查 #14）：检索段一直按 NON_FACT_MEMORY_TYPES
-        // 排除 identity/persona/journal（自述/人格/日记会挤占事实召回），pinned 段却绕过了它 ——
-        // 于是被 pin 的未审核自述能每轮注入。两段口径必须一致。
-        // ⚠️ 第二道闸在 save：#10 已让 memory_save(identity) 只落 pending，
-        // 而这里过滤 status=active —— 两道一起才堵死「未审核自述被 pin 后注入」。
-        // 线上实测 16 条 pinned 全是 preference，故本改动当前是无操作、不改变任何现有注入。
-        must_not: [{ terms: { memory_type: [...NON_FACT_MEMORY_TYPES] } }],
-      },
-    },
+    query: pinnedQuery(),
     sort: [{ updated_at: 'desc' }],
   }
 }

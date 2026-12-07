@@ -72,7 +72,24 @@ jobs:
 
             ### 本次更新
 
-            ${{ github.event.head_commit.message }}
+            **写入正确性**
+
+            - `memory_update_status` 支持 `expected_revision` 乐观锁：读取时比对、写入时带 `if_seq_no`，冲突时一个字段都不写
+            - `memory_save` 写入后回读校验；不一致重写一次，仍不一致如实回报，不改变「已保存」的结论
+
+            **检索与可见性**
+
+            - 失效条目的过滤统一到 `buildFilters`，常驻注入与计数共用同一份查询
+            - 新增 `check:visibility` 静态检查：`src/` 内手写 status 过滤直接失败
+
+            **时间语义**
+
+            - 新增 `recorded_at`（写入时刻）与可选 `valid_from`（事实成立时间）
+            - `memory_search` 的 `as_of` 优先用 `valid_from`，老数据回落 `created_at`
+
+            **评测**
+
+            - README 新增「评测」：81 条中文 gold-set，R@5 90.5%（仅关键词）/ 94.6%（关键词+向量），p50 25/45ms、p95 31/54ms
 
             ---
 

@@ -161,6 +161,14 @@ export interface WriteOptions extends CallOptions {
   refresh?: 'true' | 'wait_for'
   /** create 表示只新建（已存在 → 409），index 表示 upsert（默认） */
   opType?: 'index' | 'create'
+  /**
+   * 乐观锁：只有当前文档的 `_seq_no`/`_primary_term` 与给定值一致时才写。
+   *
+   * 两者必须成对给（ES 的硬要求），且必须来自同一次 `get` 的返回值；
+   * 不一致时 ES 返回 409 → `kind: 'conflict'`，调用方据此报「版本冲突」而不是覆盖。
+   */
+  ifSeqNo?: number
+  ifPrimaryTerm?: number
 }
 
 export interface EsWriteResult {
@@ -175,6 +183,14 @@ export interface EsGetResult {
   index: string
   /** 命中时是文档内容；404 会抛 not_found，不会走到这里 */
   source: Record<string, unknown>
+  /**
+   * 读取时刻的并发令牌（阶段 45 乐观锁）。
+   *
+   * 只在 `get` 里返回：写回时把它原样作为 `ifSeqNo`/`ifPrimaryTerm` 传回去，
+   * 就能做到「只有我读到的那一版才允许改」。缺省表示 ES 没给（极老版本或代理裁掉了）。
+   */
+  seqNo?: number
+  primaryTerm?: number
 }
 
 export interface EsSearchResult {
@@ -533,8 +549,24 @@ export function createEsClient(config: EsClientConfig): EsClient {
 
   const enc = encodeURIComponent
 
-  function refreshQuery(refresh: 'true' | 'wait_for' | undefined): string {
-    return refresh ? `?refresh=${refresh}` : ''
+  /**
+   * 写请求的查询参数：refresh + 乐观锁。
+   *
+   * `if_seq_no` 与 `if_primary_term` **必须成对**（ES 硬要求，只给一个会 400）；
+   * 调用方只给半个时这里直接忽略，宁可退化成「不加锁」也不发一个必然失败的请求。
+   */
+  function writeQuery(options: {
+    refresh?: 'true' | 'wait_for'
+    ifSeqNo?: number
+    ifPrimaryTerm?: number
+  }): string {
+    const parts: string[] = []
+    if (options.refresh) parts.push(`refresh=${options.refresh}`)
+    if (options.ifSeqNo !== undefined && options.ifPrimaryTerm !== undefined) {
+      parts.push(`if_seq_no=${options.ifSeqNo}`)
+      parts.push(`if_primary_term=${options.ifPrimaryTerm}`)
+    }
+    return parts.length === 0 ? '' : `?${parts.join('&')}`
   }
 
   return {
@@ -575,6 +607,11 @@ export function createEsClient(config: EsClientConfig): EsClient {
       const query: string[] = []
       if (options.refresh) query.push(`refresh=${options.refresh}`)
       if (options.opType === 'create') query.push('op_type=create')
+      // 乐观锁只在显式给 id 时有意义：无 id 是新建文档，没有「上一版」可比
+      if (options.id !== undefined && options.ifSeqNo !== undefined && options.ifPrimaryTerm !== undefined) {
+        query.push(`if_seq_no=${options.ifSeqNo}`)
+        query.push(`if_primary_term=${options.ifPrimaryTerm}`)
+      }
       const suffix = query.length > 0 ? `?${query.join('&')}` : ''
       const path =
         options.id === undefined
@@ -590,7 +627,13 @@ export function createEsClient(config: EsClientConfig): EsClient {
     },
 
     async get(indexName, id, call: CallOptions = {}) {
-      const raw = await request<{ _id?: unknown; _index?: unknown; _source?: unknown }>(
+      const raw = await request<{
+        _id?: unknown
+        _index?: unknown
+        _source?: unknown
+        _seq_no?: unknown
+        _primary_term?: unknown
+      }>(
         'GET',
         `/${enc(indexName)}/_doc/${enc(id)}`,
         undefined,
@@ -600,13 +643,16 @@ export function createEsClient(config: EsClientConfig): EsClient {
         id: typeof raw._id === 'string' ? raw._id : id,
         index: typeof raw._index === 'string' ? raw._index : indexName,
         source: (raw._source ?? {}) as Record<string, unknown>,
+        // 阶段 45：把并发令牌原样带走，写回时作为 ifSeqNo/ifPrimaryTerm 传回
+        ...(typeof raw._seq_no === 'number' ? { seqNo: raw._seq_no } : {}),
+        ...(typeof raw._primary_term === 'number' ? { primaryTerm: raw._primary_term } : {}),
       }
     },
 
     async updateScript(indexName, id, script, options = {}) {
       const raw = await request<{ _id?: unknown; result?: unknown }>(
         'POST',
-        `/${enc(indexName)}/_update/${enc(id)}${refreshQuery(options.refresh)}`,
+        `/${enc(indexName)}/_update/${enc(id)}${writeQuery(options)}`,
         { script: { lang: 'painless', source: script.source, params: script.params ?? {} } },
         options.signal,
       )
@@ -620,7 +666,7 @@ export function createEsClient(config: EsClientConfig): EsClient {
     async update(indexName, id, doc, options = {}) {
       const raw = await request<{ _id?: unknown; result?: unknown }>(
         'POST',
-        `/${enc(indexName)}/_update/${enc(id)}${refreshQuery(options.refresh)}`,
+        `/${enc(indexName)}/_update/${enc(id)}${writeQuery(options)}`,
         { doc },
         options.signal,
       )
@@ -634,7 +680,7 @@ export function createEsClient(config: EsClientConfig): EsClient {
     async delete(indexName, id, options = {}) {
       const raw = await request<{ _id?: unknown; result?: unknown }>(
         'DELETE',
-        `/${enc(indexName)}/_doc/${enc(id)}${refreshQuery(options.refresh)}`,
+        `/${enc(indexName)}/_doc/${enc(id)}${writeQuery(options)}`,
         undefined,
         options.signal,
       )

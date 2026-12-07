@@ -129,7 +129,8 @@ if [ -f "$EXCLUDE_FILE" ]; then
   while IFS= read -r f; do
     [ -n "$f" ] || continue
     case "$f" in \#*) continue ;; esac
-    if GIT_INDEX_FILE="$TMP_IDX" git rm --cached --quiet --ignore-unmatch -- "$f" 2>/dev/null; then
+    # -r 不能省：清单里写的是目录（如 deploy/es-lan/），不带 -r 只会匹配同名文件，目录会漏推
+    if GIT_INDEX_FILE="$TMP_IDX" git rm --cached -r --quiet --ignore-unmatch -- "$f" 2>/dev/null; then
       excluded=$((excluded + 1))
     fi
   done < "$EXCLUDE_FILE"

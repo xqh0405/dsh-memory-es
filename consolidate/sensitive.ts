@@ -89,6 +89,26 @@ const RULES: Array<{ kind: SensitiveKind; pattern: RegExp; note: string }> = [
 ]
 
 /**
+ * SSH remote 里的 `user@host` 不是邮箱（2026-12-07 修一条实际误杀）。
+ *
+ * 实测两条项目克隆记录被判 email 而 blocked，原文都是
+ * `origin=ssh://git@ssh.xqh1314.com:2233/...` —— git 的 scp 语法 `user@host:path`
+ * 与邮箱字面同形，而 `ssh.xqh1314.com` 带 TLD 正好过 email 正则。
+ *
+ * 判据只认两种**确定**是 SSH 的写法，不放宽到任意 `user@host`：
+ * 放得越宽，真邮箱越容易溜进全员可读的团队库，而这道闸的代价是不对称的。
+ *   ① `ssh://` 协议前缀 —— 无歧义；
+ *   ② scp 语法 `git@host:path` —— 只认 git 系账号，避免把 root@/admin@ 这类真账号邮箱放行。
+ * 不满足这两条的一律仍按邮箱拦（比如 `git@host` 后面不是冒号）。
+ */
+function isSshRemoteAt(text: string, start: number, end: number): boolean {
+  if (text.slice(Math.max(0, start - 6), start) === 'ssh://') return true
+  const local = text.slice(start, end).split('@')[0]?.toLowerCase() ?? ''
+  if (local !== 'git' && local !== 'gitlab') return false
+  return text[end] === ':'
+}
+
+/**
  * 扫描一段文本。返回命中列表（可能为空）。
  * 纯函数：同样的输入永远同样的输出，便于单测与复跑对拍。
  */
@@ -99,6 +119,8 @@ export function scanSensitive(text: string): SensitiveHit[] {
     const pattern = new RegExp(rule.pattern.source, rule.pattern.flags)
     for (const match of text.matchAll(pattern)) {
       if (match.index === undefined) continue
+      // email 一条要排除 SSH remote：git 的 scp 写法与邮箱字面同形
+      if (rule.kind === 'email' && isSshRemoteAt(text, match.index, match.index + match[0].length)) continue
       hits.push({
         kind: rule.kind,
         start: match.index,

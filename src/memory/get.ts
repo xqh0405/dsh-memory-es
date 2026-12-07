@@ -36,6 +36,17 @@ export interface GetItem {
   summary?: string
   confirmed_use?: number
   corrections?: number
+  /** 阶段 49：这条被写进库的时刻（事务时间） */
+  recorded_at?: string
+  /** 阶段 49：事实从何时开始成立（有效时间）；老数据缺失时等同于 recorded_at */
+  valid_from?: string
+  /**
+   * 阶段 45：这一版的并发令牌（ES `_seq_no`）。
+   *
+   * 要改这条时把它作为 `memory_update_status(expected_revision=…)` 传回去；
+   * 期间别人改过就会冲突而不是覆盖。只在 ES 返回值里带 `_seq_no` 时出现。
+   */
+  revision?: number
 }
 
 export interface GetResult {
@@ -100,6 +111,9 @@ export async function getMemories(deps: GetDeps, input: GetInput): Promise<GetRe
         ...(str(src.summary) === '' ? {} : { summary: str(src.summary) }),
         ...(num(src.confirmed_use) === undefined ? {} : { confirmed_use: num(src.confirmed_use) }),
         ...(num(src.corrections) === undefined ? {} : { corrections: num(src.corrections) }),
+        ...(num(doc.seqNo) === undefined ? {} : { revision: num(doc.seqNo) }),
+        ...(str(src.recorded_at) === '' ? {} : { recorded_at: str(src.recorded_at) }),
+        ...(str(src.valid_from) === '' ? {} : { valid_from: str(src.valid_from) }),
       })
     } catch (err) {
       if (err instanceof EsError && err.kind === 'not_found') {
@@ -145,6 +159,7 @@ const DESCRIPTION = [
   '—— 该用我：memory_search 传了 detail=summary、只拿到摘要，现在要读细节；已知 id 要复核一条记忆。',
   '—— 别用我：不知道 id（先用 memory_search）；想找新内容（检索是 memory_search 的活）。',
   `一次最多 ${MAX_GET_IDS} 条；只读个人库，不属于自己的 id 会返回在 missing 里。`,
+  '返回里的 revision 是这一版的并发令牌：要改状态时传给 memory_update_status(expected_revision=…)，期间被别人改过会冲突而不是覆盖。',
 ].join(' ')
 
 export function defineGetTool(deps: GetDeps) {
@@ -181,6 +196,9 @@ export function defineGetTool(deps: GetDeps) {
                 summary: { type: 'string' },
                 confirmed_use: { type: 'number' },
                 corrections: { type: 'number' },
+                revision: { type: 'number' },
+                recorded_at: { type: 'string' },
+                valid_from: { type: 'string' },
               },
             },
           },

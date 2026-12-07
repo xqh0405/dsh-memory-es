@@ -25,9 +25,10 @@
 
 import { defineTool } from '@deepseek-ai/dsh-tools'
 
-import type { MemoryStoreDeps } from './common.ts'
+import type { MemoryStoreDeps, OwnedDoc } from './common.ts'
 import { assertWriteAllowed, loadOwnedDoc, NON_FACT_MEMORY_TYPES, nowIso, personalIndexFor } from './common.ts'
-import { PINNED_ITEM_MAX_CHARS, PINNED_MAX_ITEMS } from '../recall-inject.ts'
+import { EsError } from '../es/http.ts'
+import { PINNED_ITEM_MAX_CHARS, PINNED_MAX_ITEMS, pinnedQuery } from '../recall-inject.ts'
 
 export const STATUS_ACTIONS = ['supersede', 'expire', 'archive', 'restore', 'mark_private', 'pin', 'unpin'] as const
 export type StatusAction = (typeof STATUS_ACTIONS)[number]
@@ -52,6 +53,13 @@ export interface UpdateStatusInput {
   reason?: string
   /** supersede 时必填：指向新版本 */
   replacement_memory_id?: string
+  /**
+   * 阶段 45：乐观锁。给 `memory_get` 返回的 `revision`，只有这条仍是那一版才改。
+   *
+   * 不传 = 保持旧行为（后写覆盖）。传了且对不上 = 抛版本冲突、一个字段都不写。
+   * 场景：两个会话同时 supersede 同一条，后一个会把前一个的链覆盖掉。
+   */
+  expected_revision?: number
 }
 
 export interface UpdateStatusResult {
@@ -89,6 +97,37 @@ function describe(action: StatusAction, status: string, replacement: string): st
 }
 
 /**
+ * 乐观锁（阶段 45）：调用方给了 `expected_revision` 时，读到的版本必须与它一致。
+ *
+ * 为什么读时先比一次：写时带 `ifSeqNo` 已经能拦住并发，但那要多打一次请求才发现；
+ * 读时比对能让「明显过期」的情况立刻返回，且错误信息里能直接给出当前版本。
+ *
+ * 读不到令牌（老版本 ES / 代理裁掉了 `_seq_no`）时**不拦**：宁可退化成不加锁，
+ * 也不要让工具在拿不到令牌的部署里整个不可用。
+ */
+function checkExpectedRevision(current: OwnedDoc, expected: number | undefined): void {
+  if (expected === undefined) return
+  if (!Number.isInteger(expected) || expected < 0) {
+    throw new Error('memory_update_status: expected_revision 必须是非负整数（从 memory_get 返回的 revision 拿）')
+  }
+  if (current.seqNo === undefined) return
+  if (current.seqNo !== expected) {
+    throw new Error(
+      `memory_update_status: 版本冲突——这条在你读完之后被改过`
+      + `（你看到的是 revision ${expected}，当前是 ${current.seqNo}）。`
+      + '先用 memory_get 拿最新内容与 revision 再重试；不要直接覆盖。',
+    )
+  }
+}
+
+/** 写回时带的 CAS 参数；令牌不全时返回空对象（退化成普通写） */
+function casOptions(current: OwnedDoc): { ifSeqNo?: number; ifPrimaryTerm?: number } {
+  return current.seqNo !== undefined && current.primaryTerm !== undefined
+    ? { ifSeqNo: current.seqNo, ifPrimaryTerm: current.primaryTerm }
+    : {}
+}
+
+/**
  * 数一下当前有多少条「可注入的常驻」，供 pin 回执报上限用。
  *
  * 口径与 `pinnedSearchBody` 完全一致（pinned + active，且排除非事实三类）——
@@ -103,12 +142,8 @@ async function countPinned(deps: UpdateStatusDeps, index: string): Promise<numbe
       index,
       {
         size: 0,
-        query: {
-          bool: {
-            filter: [{ term: { pinned: true } }, { term: { status: 'active' } }],
-            must_not: [{ terms: { memory_type: [...NON_FACT_MEMORY_TYPES] } }],
-          },
-        },
+        // 阶段 48：与注入段共用同一份查询条件，口径一致从「注释约定」变成结构性保证
+        query: pinnedQuery(),
       },
       { signal: deps.signal },
     )
@@ -140,6 +175,37 @@ export async function updateStatus(
   const now = nowIso(deps.now?.() ?? new Date())
 
   const current = await loadOwnedDoc(deps, input.memory_id)
+  // 阶段 45：给了 expected_revision 才启用乐观锁；不给 = 与旧行为逐位一致
+  checkExpectedRevision(current, input.expected_revision)
+  if (input.expected_revision !== undefined && current.seqNo === undefined) {
+    // 配了锁却没生效：不能静默——运维要能看出这台 ES / 这层代理没回 `_seq_no`
+    log({ tool: 'status', user: deps.userId, memory_id: current.id, event: 'revision_unavailable' })
+  }
+  const cas = input.expected_revision === undefined ? {} : casOptions(current)
+  /**
+   * 写这条文档的统一入口：只有它带乐观锁。
+   *
+   * supersede 的第二次写（回填新文档的 supersedes）**不走这里**——那次的令牌属于新文档，
+   * 用旧文档的 seq_no 去写会必然 409。
+   */
+  const writeCurrent = async (patch: Record<string, unknown>) => {
+    try {
+      return await deps.writer.update(index, current.id, patch, {
+        refresh: 'wait_for',
+        signal: deps.signal,
+        ...cas,
+      })
+    } catch (err) {
+      if (input.expected_revision !== undefined && err instanceof EsError && err.kind === 'conflict') {
+        throw new Error(
+          `memory_update_status: 版本冲突——读完之后这条又被改了（expected_revision=${input.expected_revision}），`
+          + '本次一个字段都没写。先 memory_get 拿最新 revision 再重试。',
+          { cause: err },
+        )
+      }
+      throw err
+    }
+  }
   const replacementId = (input.replacement_memory_id ?? '').trim()
   // 阶段 13：没给原因就用动作名兜底，保证 `forget_reason` 永远有值可查
   // （「没写原因」和「原因是 superseded」在语义上是一回事：都是被新版本取代）
@@ -158,23 +224,18 @@ export async function updateStatus(
     // ① 旧文档下架：先做这一步，保证检索立刻正确。
     // signal 必须两步都带：只带第二步的话，调用方已取消时第一步照样会写下去。
     const signal = deps.signal
-    const oldWrite = await deps.writer.update(
-      index,
-      current.id,
-      {
-        status: 'superseded',
-        superseded_by: replacementId,
-        // 阶段 39：失效语义（撤销而不是覆盖）。`valid_until` 让「从何时起不再算数」可查，
-        // `revoked_by` 指向取代它的那条，`revoke_reason` 是给人看的原因。
-        // 三个字段都是**新增**：老数据缺省即「没有失效」，检索侧按缺失放过。
-        valid_until: now,
-        revoked_by: replacementId,
-        revoke_reason: reason === '' ? 'superseded' : reason,
-        forget_reason: reason === '' ? 'superseded' : reason,
-        updated_at: now,
-      },
-      { refresh: 'wait_for', signal },
-    )
+    const oldWrite = await writeCurrent({
+      status: 'superseded',
+      superseded_by: replacementId,
+      // 阶段 39：失效语义（撤销而不是覆盖）。`valid_until` 让「从何时起不再算数」可查，
+      // `revoked_by` 指向取代它的那条，`revoke_reason` 是给人看的原因。
+      // 三个字段都是**新增**：老数据缺省即「没有失效」，检索侧按缺失放过。
+      valid_until: now,
+      revoked_by: replacementId,
+      revoke_reason: reason === '' ? 'superseded' : reason,
+      forget_reason: reason === '' ? 'superseded' : reason,
+      updated_at: now,
+    })
     // ② 新文档回填 supersedes（可追溯的那一格）
     await deps.writer.update(
       index,
@@ -205,7 +266,7 @@ export async function updateStatus(
   }
 
   if (action === 'archive') {
-    await deps.writer.update(index, current.id, { status: 'archived', updated_at: now }, { refresh: 'wait_for' })
+    await writeCurrent({ status: 'archived', updated_at: now })
     return {
       memory_id: current.id,
       action,
@@ -247,24 +308,19 @@ export async function updateStatus(
     const condensed = typeof current.source.summary === 'string' && current.source.summary.trim() !== ''
     const requeued = current.source.distill_state === 'skipped'
       && (prevStatus === 'quarantine' || (origin !== 'import' && !condensed))
-    await deps.writer.update(
-      index,
-      current.id,
-      {
-        status: 'active',
-        superseded_by: null,
-        quarantine_reason: null,
-        forget_reason: null,
-        // 阶段 39：不清这三个字段的话，restore 之后会继续被 `valid_until < now` 挡在检索外
-        // ——「恢复了但还是搜不到」，比不恢复更难查。
-        valid_until: null,
-        revoked_by: null,
-        revoke_reason: null,
-        ...(requeued ? { distill_state: 'pending' } : {}),
-        updated_at: now,
-      },
-      { refresh: 'wait_for', signal: deps.signal },
-    )
+    await writeCurrent({
+      status: 'active',
+      superseded_by: null,
+      quarantine_reason: null,
+      forget_reason: null,
+      // 阶段 39：不清这三个字段的话，restore 之后会继续被 `valid_until < now` 挡在检索外
+      // ——「恢复了但还是搜不到」，比不恢复更难查。
+      valid_until: null,
+      revoked_by: null,
+      revoke_reason: null,
+      ...(requeued ? { distill_state: 'pending' } : {}),
+      updated_at: now,
+    })
     const base = describe(action, 'active', '')
     return {
       memory_id: current.id,
@@ -282,12 +338,7 @@ export async function updateStatus(
   if (action === 'pin' || action === 'unpin') {
     // 阶段 33：只改 pinned 一位。不改 status —— 置顶与「在不在检索里」是两条正交的轴：
     // 把 archived 的条目 pin 起来不该让它复活，pin 一条 active 的也不该改它的可见性。
-    const written = await deps.writer.update(
-      index,
-      current.id,
-      { pinned: action === 'pin', updated_at: now },
-      { refresh: 'wait_for', signal: deps.signal },
-    )
+    const written = await writeCurrent({ pinned: action === 'pin', updated_at: now })
     const status = typeof current.source.status === 'string' ? current.source.status : 'active'
     log({
       tool: 'status',
@@ -332,10 +383,7 @@ export async function updateStatus(
           updated_at: now,
         }
       : { privacy: 'private', updated_at: now }
-  const written = await deps.writer.update(index, current.id, patch, {
-    refresh: 'wait_for',
-    signal: deps.signal,
-  })
+  const written = await writeCurrent(patch)
 
   const status = action === 'expire' ? 'expired' : (typeof current.source.status === 'string' ? current.source.status : 'active')
   const privacy = action === 'mark_private' ? 'private' : (typeof current.source.privacy === 'string' ? current.source.privacy : 'normal')
@@ -370,6 +418,7 @@ const DESCRIPTION = [
   'expire：直接作废。mark_private：涉及隐私、不再参与整理任务（状态不变）。',
   'pin：置为常驻，之后每一轮注入都会带上它（不看当前问题）；unpin：取消常驻。用户说「记住这条、以后都要」时用 pin。',
   '什么时候用：记忆过时了、被新决定覆盖了、或用户说「这条别用了」。不要靠重复写同内容来覆盖。',
+  '并发场景（两处同时改同一条）先 memory_get 拿 revision，再传 expected_revision：对不上会冲突而不是互相覆盖。',
 ].join(' ')
 
 export function defineStatusTool(deps: UpdateStatusDeps) {
@@ -395,6 +444,10 @@ export function defineStatusTool(deps: UpdateStatusDeps) {
       reason: {
         type: 'string',
         description: '为什么改（审计用，只进日志，不写入文档）。',
+      },
+      expected_revision: {
+        type: 'number',
+        description: '可选乐观锁：填 memory_get 返回的 revision。期间被别人改过就返回版本冲突、一个字段都不写；不填=保持旧行为（后写覆盖）。',
       },
     },
     output: {

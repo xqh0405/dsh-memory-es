@@ -29,7 +29,7 @@ import { dshMemoryDataDir } from './sessions.ts'
 
 /** 共享连接块：rerank / distill / vision 共用一个网关，避免各配一遍 */
 export interface LocalModelsConfig {
-  /** 例 `http://192.168.50.127:8080/v1`；留空 = 全部能力视为未配置 */
+  /** 例 `http://<内网推理网关>:8080/v1`；留空 = 全部能力视为未配置 */
   baseUrl: string
   /**
    * 凭据引用名（DSH credential-ref，如 `LLAMA_SWAP_KEY`）。

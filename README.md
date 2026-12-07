@@ -1,6 +1,6 @@
 # dsh-memory-es
 
-**当前版本：0.7.11** · **DSH 版本：≥ 0.1.0**（`engines.dsh`；当前在 **0.2.2-rc.1** 上运行）
+**当前版本：0.7.12** · **DSH 版本：≥ 0.1.0**（`engines.dsh`；当前在 **0.2.2-rc.5** 上运行）
 
 DSH（DeepSeek Harness）的记忆插件：用 Elasticsearch 做存储与检索，给 AI 助手一套跨会话、可检索、可治理的双层记忆——**个人记忆库**负责「我记得你」，**团队知识库**负责「我们踩过的坑」，两者可以互相晋升、彼此隔离。
 
@@ -89,7 +89,7 @@ cd dsh-memory-es-<版本>
 ./install.sh --dsh-home /data/dsh   # dsh 跑在容器里时（root 执行再加 --owner node）
 ```
 
-前置条件：Linux + Docker（`docker compose` v2）、内存 ≥ 4 GB、Node.js ≥ 22 + dsh ≥ 0.1.0（`engines.dsh`，当前实测版本 0.2.2-rc.1）；向量检索还需要 Ollama 与 `bge-m3`（没有它只剩关键词检索）。首次起 ES 要出网拉镜像与中文分词插件。
+前置条件：Linux + Docker（`docker compose` v2）、内存 ≥ 4 GB、Node.js ≥ 22 + dsh ≥ 0.1.0（`engines.dsh`，当前实测版本 0.2.2-rc.5）；向量检索还需要 Ollama 与 `bge-m3`（没有它只剩关键词检索）。首次起 ES 要出网拉镜像与中文分词插件。
 
 **没有 ES 的机器**（第一次装）再跑一条，把库和账号一起备好：
 
@@ -125,9 +125,35 @@ profile 的 `cordis.patch.yml`（`es.caCertPath` 可以留空，会自动找到�
 - **成员实例**：只换代码；升级前做只读体检，缺字段就跳过、等下一轮（ES 是共享的，不需要各自迁移）。
 - 排障：`~/.dsh/memory-es/update/update.log`；只读核对版本：`node scripts/update-check.mjs`。
 
+## 评测
+
+口径与数字都可复跑，不引用任何厂商自报榜单。当前基线（2026-12-07 实测，单机到 ES）：
+
+数据集是仓库内的 `tests/eval/cjk-goldset.jsonl`：81 条中文查询（可答 74 / 弃答 7），
+`R@5` 指正确答案落在前 5 条内。
+
+| 模式 | R@5 | MRR | p50 | p95 |
+|---|---|---|---|---|
+| 仅关键词（BM25；与向量降级走同一条代码） | 90.5% | 0.556 | 25 ms | 31 ms |
+| 关键词 + 向量（RRF 融合，生产默认） | 94.6% | 0.739 | 45 ms | 54 ms |
+
+两点连起来就是当前的准确率–延迟前沿：向量把 R@5 抬了 **4.1pp**，代价是 p95 多 **23ms**。
+如果更在意尾延迟，关掉向量（或让它降级）就在左边那个点上——这是同一个代码路径，不是两套实现。
+
+复跑：
+
+```bash
+node scripts/eval-cjk-goldset.ts --config <你的 cordis.patch.yml> --json out.json
+```
+
+两条口径说明：
+
+- 延迟只算一次 `memory_search` 的端到端耗时（含 ES 往返），不含模型调用；不同机器与网络差异很大，**不要把它当 SLA**。
+- 弃答档（本不该命中任何内容）当前 7 条**全部误命中**——这是已知缺口，没有藏。想改善它得先积累真实的「问不到」样本；硬调门槛会把正常召回一起压掉。
+
 ## 版本
 
-当前 **0.7.11**。版本号是 `X.Y.Z` 纯数字，唯一来源是 `package.json`：
+当前 **0.7.12**。版本号是 `X.Y.Z` 纯数字，唯一来源是 `package.json`：
 
 ```bash
 scripts/version.sh              # 看当前版本

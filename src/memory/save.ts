@@ -96,6 +96,14 @@ export interface SaveInput {
    * 真正的「每轮都在」由注入侧读 `pinned=true AND status=active` 决定。
    */
   pinned?: boolean
+  /**
+   * 阶段 49：这条事实**从什么时候开始成立**（ISO 8601）。
+   *
+   * 与 `recorded_at`（写进库的时刻，系统写、不可变）是两条轴：
+   *  · 缺省等于 `recorded_at`——事实从记录时刻开始成立，这也是旧行为的等价表达；
+   *  · 显式给值时用来回答「那时这条是不是已经成立」，`memory_search(as_of=…)` 会用它。
+   */
+  valid_from?: string
 }
 
 /**
@@ -130,6 +138,15 @@ export interface SaveResult {
    * 之一，光看状态分不出原因；`reason` 的文案会随说明变，拿它做统计一改文案就失效。
    */
   reason_code?: SaveReasonCode
+  /**
+   * 阶段 45：写后回读的结果。
+   *
+   *  · `retried` —— 第一次回读内容对不上，重写一次后一致（并发写坏或刷新边界）
+   *  · `failed`  —— 重写后仍对不上：写入已生效，但库里不是这一版，需要人工复查
+   *
+   * 缺省（不出现）= 回读一致，或读端点不可用（不可用不算写入失败）。
+   */
+  read_back?: 'retried' | 'failed'
   /** 近似去重提示：库里已有内容相近的条目（cos ≥ 阈值），**没有阻塞写入** */
   similar_to?: string[]
   /**
@@ -339,6 +356,17 @@ export function buildMemoryDoc(
     arousal = Math.round(input.arousal * 10_000) / 10_000
   }
 
+  // 阶段 49：事实成立时间。脏值直接拒绝，不静默回落到记录时刻——
+  // 否则「模型传了个 2024-13-01」会被悄悄当成今天，as_of 回看就会答错。
+  let validFrom: string | undefined
+  if (input.valid_from !== undefined) {
+    const parsed = new Date(String(input.valid_from))
+    if (Number.isNaN(parsed.getTime())) {
+      throw new Error(`memory_save: valid_from 不是合法日期（收到「${String(input.valid_from)}」），用 ISO 8601，如 2026-10-01`)
+    }
+    validFrom = parsed.toISOString()
+  }
+
   const timestamp = isIsoDate(options.now)
   const doc: Record<string, unknown> = {
     memory_id: options.memoryId,
@@ -373,6 +401,19 @@ export function buildMemoryDoc(
     activation: 0,
     content_sha256: sha256Hex(normalized),
     created_at: timestamp,
+    /**
+     * 阶段 49：事务时间（这条被写进库的时刻）。
+     *
+     * 与 `created_at` 同值、但语义不同：`created_at` 是历史字段，被当成了「这条什么时候存在」；
+     * `recorded_at` 明确说「我们什么时候知道这件事」。分开写是为了将来 `created_at` 可以承载
+     * 别的时间（例如导入的历史数据），而 `recorded_at` 永远只由系统写。
+     */
+    recorded_at: timestamp,
+    /**
+     * 阶段 49：有效时间（事实从何时成立）。缺省 = 记录时刻（等价于旧行为）。
+     * `memory_search(as_of=…)` 用它回答「那时这条是否已成立」。
+     */
+    valid_from: validFrom ?? timestamp,
     updated_at: timestamp,
   }
   if (expiresAt !== undefined) doc.expires_at = expiresAt
@@ -607,6 +648,33 @@ async function dedupeAfterWrite(
 }
 
 /**
+ * 阶段 45：写后回读一次，确认「库里这一版」就是「回执说写进去的那一版」。
+ *
+ * `refresh: 'wait_for'` 只保证**写完立刻可搜**，不保证搜到的是我这份：
+ * 同 id 并发覆盖、写入被路由到别的集群、mapping 吞字段，都会让回执说成功而库是别人那版。
+ *
+ * 读端点不可用（没有 get / 401 / 网络）时返回 `unavailable`——**不能当成写入失败**：
+ * 写已经生效，误报失败会让调用方重试、产生重复。
+ */
+async function readBackSha(
+  deps: SaveDeps,
+  index: string,
+  memoryId: string,
+  expectedSha: string,
+): Promise<'ok' | 'mismatch' | 'unavailable'> {
+  if (typeof deps.reader?.get !== 'function') return 'unavailable'
+  try {
+    const got = await deps.reader.get(index, memoryId, { signal: deps.signal })
+    const actual = typeof got.source.content_sha256 === 'string' ? got.source.content_sha256 : ''
+    return actual === expectedSha ? 'ok' : 'mismatch'
+  } catch (err) {
+    // 404 说明这份根本没写进去 → 属于 mismatch（值得重写一次）
+    if (err instanceof EsError && err.kind === 'not_found') return 'mismatch'
+    return 'unavailable'
+  }
+}
+
+/**
  * 编排：去重 → embedding（可降级）→ F3 → 写（refresh=wait_for，写完立刻可搜）。
  * 失败一律抛（不吞）：ES 不可用时记忆操作必须**明确失败**，不能装作已保存（§6.5）。
  */
@@ -799,6 +867,32 @@ export async function saveMemory(deps: SaveDeps, input: SaveInput): Promise<Save
     throw err
   }
 
+  // 阶段 45：写后回读校验。必须在 dedupe 之前——dedupe 可能把「自己」删掉，
+  // 之后回读必然 404，会把正常的并发合并误报成写入失败。
+  let readBack: 'ok' | 'retried' | 'failed' = 'ok'
+  {
+    const memoryId = String(built.doc.memory_id)
+    const first = await readBackSha(deps, built.index, memoryId, built.contentSha256)
+    if (first === 'mismatch') {
+      // 只重写一次：一致就说明「并发窗口过去了」；仍不一致就如实报 failed，让调用方复查
+      try {
+        await deps.writer.index(built.index, built.doc, {
+          id: memoryId,
+          refresh: 'wait_for',
+          signal: deps.signal,
+        })
+        const second = await readBackSha(deps, built.index, memoryId, built.contentSha256)
+        readBack = second === 'ok' ? 'retried' : 'failed'
+      } catch (err) {
+        log({ tool: 'save', user: deps.userId, event: 'read_back_retry_failed', error: formatEsError(err) })
+        readBack = 'failed'
+      }
+      log({ tool: 'save', user: deps.userId, event: 'read_back', result: readBack })
+    } else if (first === 'unavailable') {
+      log({ tool: 'save', user: deps.userId, event: 'read_back_unavailable' })
+    }
+  }
+
   // 阶段 38：并发幂等补偿。失败不改变「已写入」的结论，只留痕——
   // 补偿是「让重试不产生第二条」，不是写成功的前提。
   let mergedInto: string | undefined
@@ -872,6 +966,12 @@ export async function saveMemory(deps: SaveDeps, input: SaveInput): Promise<Save
     similarTo.length === 0
       ? ''
       : `；库里有 ${similarTo.length} 条内容相近（${similarTo.slice(0, 3).join(' / ')}），若是同一条请用 memory_update_status 标记取代`
+  const readBackText =
+    readBack === 'failed'
+      ? '；但写后回读不一致：库里这一版可能已被并发覆盖，请用 memory_get 复查'
+      : readBack === 'retried'
+        ? '（写后回读发现不一致，已重写一次并确认）'
+        : ''
 
   return {
     status: 'created',
@@ -880,7 +980,8 @@ export async function saveMemory(deps: SaveDeps, input: SaveInput): Promise<Save
     degraded,
     quarantined: false,
     ...(similarTo.length === 0 ? {} : { similar_to: similarTo }),
-    text: `${baseText}${similarText}`,
+    ...(readBack === 'ok' ? {} : { read_back: readBack }),
+    text: `${baseText}${similarText}${readBackText}`,
   }
 }
 
@@ -943,6 +1044,13 @@ export function defineSaveTool(deps: SaveDeps) {
         type: 'integer',
         description: `可选：多少天后过期（1~${MAX_TTL_DAYS}）。只给确实会过期的临时约定用。`,
       },
+      valid_from: {
+        type: 'string',
+        description:
+          '可选：这条事实**从什么时候开始成立**（ISO 8601，如 2026-10-01）。'
+          + '缺省等于写入时刻。只在正文说的是「过去就已经如此」的事实时才给——'
+          + 'memory_search(as_of=…) 用它回答「那时这条是否已经成立」。',
+      },
       pinned: {
         type: 'boolean',
         description:
@@ -963,6 +1071,7 @@ export function defineSaveTool(deps: SaveDeps) {
           quarantined: { type: 'boolean', required: true },
           reason: { type: 'string' },
           reason_code: { type: 'string', enum: ['duplicate', 'quarantine', 'pinned_budget'] },
+          read_back: { type: 'string', enum: ['retried', 'failed'] },
           similar_to: { type: 'array', items: { type: 'string' } },
           try_instead: { type: 'string' },
           text: { type: 'string', required: true },

@@ -59,9 +59,18 @@ async function startAdmissionFake(state: Partial<FakeState> = {}): Promise<{
     }
 
     if (req.method === 'GET' && req.path.includes('/_doc/')) {
+      // 阶段 45：写后回读要能拿到「刚写进去的那份」；按 id 回显，找不到才回落旧行为
+      const match = /\/_doc\/([^/?]+)/.exec(req.path)
+      const id = match ? decodeURIComponent(match[1]) : ''
+      const found = [...written].reverse().find((doc) => doc.memory_id === id)
+      if (found) {
+        sendJson(res, 200, { _id: id, _index: 'personal_memory_xqh', found: true, _source: found })
+        return
+      }
       sendJson(res, 200, {
         _id: FIXED_ID,
         _index: 'personal_memory_xqh',
+        found: true,
         _source: { related: resolved.existingRelated },
       })
       return

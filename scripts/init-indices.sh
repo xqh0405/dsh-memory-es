@@ -129,7 +129,9 @@ es_quiet -X PUT "$ES/_index_template/personal_memory_template" -d @- <<'JSON'
 
         "created_at":        { "type": "date" },
         "updated_at":        { "type": "date" },
-        "expires_at":        { "type": "date" }
+        "expires_at":        { "type": "date" },
+        "recorded_at":       { "type": "date" },
+        "valid_from":        { "type": "date" }
       }
     }
   }

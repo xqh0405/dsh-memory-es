@@ -163,16 +163,21 @@ describe('pinned 正文截断', () => {
   })
 })
 describe('pinned 取数口径', () => {
-  test('查询条件只认 pinned=true 且 status=active（不看 query）', () => {
+  test('查询条件只认 pinned=true 且走统一可见性过滤（不看 query）', () => {
     const body = pinnedSearchBody(16) as {
       size: number
       query: { bool: { filter: Array<Record<string, unknown>> } }
     }
     assert.equal(body.size, 16)
-    assert.deepEqual(body.query.bool.filter, [
-      { term: { pinned: true } },
-      { term: { status: 'active' } },
-    ])
+    const [first, ...rest] = body.query.bool.filter
+    assert.deepEqual(first, { term: { pinned: true } })
+    // 阶段 48：status 由 buildFilters 生成（它同时负责失效兜底），这里只钉住「它在」
+    assert.deepEqual(rest[0], { term: { status: 'active' } })
+    // 关键回归：已失效（valid_until 到点 / 已被 supersede）的常驻不得再注入。
+    // 时间戳每次调用都不同，所以按结构断言而不是整体 deepEqual。
+    const serialized = JSON.stringify(rest)
+    assert.ok(serialized.includes('"valid_until"'), '必须带 valid_until 兜底')
+    assert.ok(serialized.includes('"superseded_by"'), '必须带 superseded_by 兜底')
     // 没有 must/multi_match/knn —— 常驻段不参与检索，这是它「与问题无关也在」的根源
     assert.equal('must' in body.query.bool, false)
     assert.equal('knn' in body, false)
