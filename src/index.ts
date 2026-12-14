@@ -696,35 +696,40 @@ export function apply(ctx: Context, config: ConfigType): void {
   if (config.traits.enabled) {
     let lastRunDate = ''
     const runTraitsDaily = (): void => {
-      const now = new Date()
-      // 容器跑在 UTC：必须按配置时区取「今天几号 / 现在几点」，否则 02:30 会变成 10:30
-      const zoned = zonedParts(now, config.traits.timeZone)
-      const today = zoned.date
-      if (lastRunDate === today) return
-      const dueMinutes = minutesOfDay(config.traits.at, { hour: 2, minute: 30 })
-      if (zoned.hour * 60 + zoned.minute < dueMinutes) return
-      lastRunDate = today
-      logger.info('traits: 到点自动提炼（回看 %d 天）', config.traits.days)
-      runTraitsJob(traitsDeps, {
-        days: config.traits.days,
-        summarize: (prompt) => summarizeTraits(prompt),
-      })
-        .then((result) => {
-          logger.info(
-            'traits: 完成 sources=%d candidates=%d written=%d duplicates=%d quota_skipped=%d skipped=%s',
-            result.sources,
-            result.candidates,
-            result.written,
-            result.duplicates,
-            result.quotaSkipped,
-            result.skipped ?? '',
-          )
+      try {
+        const now = new Date()
+        // 容器跑在 UTC：必须按配置时区取「今天几号 / 现在几点」，否则 02:30 会变成 10:30
+        const zoned = zonedParts(now, config.traits.timeZone)
+        const today = zoned.date
+        if (lastRunDate === today) return
+        const dueMinutes = minutesOfDay(config.traits.at, { hour: 2, minute: 30 })
+        if (zoned.hour * 60 + zoned.minute < dueMinutes) return
+        lastRunDate = today
+        logger.info('traits: 到点自动提炼（回看 %d 天）', config.traits.days)
+        runTraitsJob(traitsDeps, {
+          days: config.traits.days,
+          summarize: (prompt) => summarizeTraits(prompt),
         })
-        .catch((err: unknown) => {
-          // 放开标记让下一个整点重试；不抛到定时器外面
-          lastRunDate = ''
-          logger.warn('traits: 自动提炼失败 %s', String(err).slice(0, 160))
-        })
+          .then((result) => {
+            logger.info(
+              'traits: 完成 sources=%d candidates=%d written=%d duplicates=%d quota_skipped=%d skipped=%s',
+              result.sources,
+              result.candidates,
+              result.written,
+              result.duplicates,
+              result.quotaSkipped,
+              result.skipped ?? '',
+            )
+          })
+          .catch((err: unknown) => {
+            // 放开标记让下一个整点重试；不抛到定时器外面
+            lastRunDate = ''
+            logger.warn('traits: 自动提炼失败 %s', String(err).slice(0, 160))
+          })
+      } catch (err) {
+        // 定时器回调里的同步异常（例如时区解析失败）不能逃逸成未捕获异常
+        logger.warn('traits: 定时检查异常 %s', String(err).slice(0, 160))
+      }
     }
     ctx.effect(() => {
       const timer = setInterval(runTraitsDaily, 60 * 60_000)
@@ -870,15 +875,20 @@ export function apply(ctx: Context, config: ConfigType): void {
       timeZone: config.journal.timeZone,
     }
     const runJournal = (): void => {
-      maybeRunDailyJournal(journalDeps)
-        .then((result) => {
-          if (result.ran) {
-            logger.info('journal: 已写入 %s（%d 字）', result.date, result.chars ?? 0)
-          } else if (result.reason !== 'not-due' && result.reason !== 'already-done') {
-            logger.info('journal: 跳过（%s）', result.reason)
-          }
-        })
-        .catch((err: unknown) => logger.warn('journal: 失败 %s', String(err).slice(0, 160)))
+      try {
+        maybeRunDailyJournal(journalDeps)
+          .then((result) => {
+            if (result.ran) {
+              logger.info('journal: 已写入 %s（%d 字）', result.date, result.chars ?? 0)
+            } else if (result.reason !== 'not-due' && result.reason !== 'already-done') {
+              logger.info('journal: 跳过（%s）', result.reason)
+            }
+          })
+          .catch((err: unknown) => logger.warn('journal: 失败 %s', String(err).slice(0, 160)))
+      } catch (err) {
+        // 定时器回调里的同步异常（例如时区解析失败）不能逃逸成未捕获异常
+        logger.warn('journal: 定时检查异常 %s', String(err).slice(0, 160))
+      }
     }
     ctx.effect(() => {
       // 检查粒度必须**细于「从 due 到下一次整点」这段窗口**：默认 due=23:30，
@@ -970,16 +980,17 @@ export function apply(ctx: Context, config: ConfigType): void {
     let updateRunning = false
     const updateTick = async (): Promise<void> => {
       if (updateRunning) return
-      const state = readUpdateState(updateStateDir)
-      if (!isDue(config.update.at, config.update.timeZone, state.lastCheckDate, new Date())) return
       updateRunning = true
       try {
+        const state = readUpdateState(updateStateDir)
+        // isDue 会解析配置时区；把它放进 try，避免异常从定时器回调逃逸打崩进程
+        if (!isDue(config.update.at, config.update.timeZone, state.lastCheckDate, new Date())) return
         const outcome = await runUpdate(updateDeps)
         if (outcome.action !== 'skipped') {
           logger.info('update: %s（%s）', outcome.action, outcome.reason)
         }
       } catch (err) {
-        logger.warn('update: 失败 %s', String(err).slice(0, 160))
+        logger.warn('update: 检查/更新失败 %s', String(err).slice(0, 160))
       } finally {
         updateRunning = false
       }
@@ -1264,7 +1275,7 @@ export function apply(ctx: Context, config: ConfigType): void {
        *  · **失败即空**：这里出错只影响这一段的增益，绝不能拖累检索或把回合拖慢。
        */
       const pinnedIndex = personalIndexName(config)
-      const fetchPinned = async (): Promise<Projected[]> => {
+      const fetchPinned = async (signal: AbortSignal): Promise<Projected[]> => {
         if (!inject.pinnedEnabled || inject.pinnedMaxChars <= 0) return []
         try {
           const res = await reader.search(
@@ -1273,7 +1284,7 @@ export function apply(ctx: Context, config: ConfigType): void {
             // 只取 16 条等于「先让 ES 随便挑 16 条、再在这 16 条里排序」。
             // 旧版 `PINNED_MAX_ITEMS * 2` 且无 sort → 超 16 条时选中哪批不确定（审查 #13）。
             pinnedSearchBody(PINNED_FETCH_SIZE),
-            { signal: AbortSignal.timeout(inject.timeoutMs) },
+            { signal },
           )
           return normalizePinnedHits(res.hits)
         } catch {
@@ -1333,8 +1344,10 @@ export function apply(ctx: Context, config: ConfigType): void {
           return cachedResult.text
         }
 
+        // 整轮注入共用一个 deadline：pinned 与检索串行时不能各自计时（否则可达 2×timeoutMs）
+        const deadline = AbortSignal.timeout(inject.timeoutMs)
         // pinned 段先取：它不依赖检索结果，检索超时/低分时它仍然要进
-        const pinnedHits = await fetchPinned()
+        const pinnedHits = await fetchPinned(deadline)
 
         type ItemPairs = Array<{ memory_id: string; chars: number }>
         const compose = (hits: readonly Projected[]): {
@@ -1396,7 +1409,7 @@ export function apply(ctx: Context, config: ConfigType): void {
               confidence: config.confidence,
               ranking: config.ranking,
               mood: () => mood.state,
-              signal: AbortSignal.timeout(inject.timeoutMs),
+              signal: deadline,
               // 传 log：否则 search.ts 的 log 默认 noop，它在 catch 里算好的
               // formatEsError（含 ES 错误类型与提示）会被白扔，排查时只剩一个 outcome。
               log: (event) => logger.info('inject-search %o', event),

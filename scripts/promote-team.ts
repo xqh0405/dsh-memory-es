@@ -19,11 +19,15 @@ import { readFileSync } from 'node:fs'
 import { pickNeighbors } from '../src/edges.ts'
 import type { Edge } from '../src/edges.ts'
 import { findTextDuplicate, type TextNeighbor } from './lib/dedupe.ts'
+import { promotionAuditEntry } from './lib/audit-events.ts'
+import { writeAudit } from '../consolidate/audit.ts'
 import { clientFor } from './lib/es-creds.ts'
 import { knnBody } from '../src/es/dsl.ts'
 
 const TEAM_INDEX = 'team_knowledge'
 const PERSONAL_PREFIX = 'personal_memory_'
+// 审计流水索引：与 consolidate/cli.ts 同源（可用 MEM_AUDIT_INDEX 覆盖，容器里的键名一致）
+const AUDIT_INDEX = process.env.MEM_AUDIT_INDEX ?? 'memory_audit'
 const DIMS = 1024
 // 与 src/config.ts 的 edges 默认值对齐
 const EDGE_CFG = { topK: 5, minScore: 0.55, maxScore: 0.85 } as const
@@ -105,6 +109,7 @@ async function main(): Promise<void> {
   let skippedAlready = 0
   let skippedNoSource = 0
   let failed = 0
+  let auditFailed = 0
 
   for (const [i, c] of list.entries()) {
     const tag = `#${i}[${c.source_user}/${(c.source_id ?? '').slice(0, 8)}]`
@@ -225,6 +230,22 @@ async function main(): Promise<void> {
       // 4. 回写个人库 promote_state
       await personal.update(pIndex, c.source_id, { promote_state: 'promoted', updated_at: now }, { refresh: 'wait_for' })
 
+      // 5. 审计：一条晋升一条流水（团队库索引写成功、个人库状态也回写成功才记）。
+      //    失败/跳过在上面各分支已 continue，永远不会走到这里，所以不会把失败记成成功。
+      //    writeAudit 内部吞异常并打日志（见 consolidate/audit.ts 文件头），这里只统计失败数。
+      const audited = await writeAudit(
+        { client: teamClient, index: AUDIT_INDEX },
+        promotionAuditEntry({
+          actorUser: c.source_user,
+          memoryId: c.source_id,
+          teamDocId: docId,
+          at: new Date(now),
+          reason: 'promote-team',
+          note: `candidate file: ${file}`,
+        }),
+      )
+      if (!audited) auditFailed++
+
       promoted++
       console.log(`  +   ${tag} 已晋升 team_knowledge/${docId.slice(0, 8)}（边 ${edges.length}，相似 ${best.toFixed(3)}）`)
     } catch (err) {
@@ -233,7 +254,7 @@ async function main(): Promise<void> {
     }
   }
 
-  console.log(`done: promoted=${promoted} skippedAlready=${skippedAlready} skippedDup=${skippedDup} skippedNoSource=${skippedNoSource} failed=${failed}${dry ? '（dry-run）' : ''}`)
+  console.log(`done: promoted=${promoted} skippedAlready=${skippedAlready} skippedDup=${skippedDup} skippedNoSource=${skippedNoSource} failed=${failed} auditFailed=${auditFailed}${dry ? '（dry-run）' : ''}`)
 }
 
 main().catch((err) => {

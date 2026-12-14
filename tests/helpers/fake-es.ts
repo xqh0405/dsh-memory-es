@@ -113,7 +113,11 @@ export async function startFakeEs(
     get msearchCalls() {
       return msearchCalls
     },
-    close: () => new Promise<void>((resolve, reject) => server.close((err) => (err ? reject(err) : resolve()))),
+    close: () => new Promise<void>((resolve, reject) => {
+      // 超时/中止类用例会留下客户端已取消的连接；主动断开，避免 server.close 等待 keep-alive 超时拖慢测试
+      server.closeAllConnections?.()
+      server.close((err) => (err ? reject(err) : resolve()))
+    }),
   }
 }
 

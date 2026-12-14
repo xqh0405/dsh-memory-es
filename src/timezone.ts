@@ -94,10 +94,11 @@ export function addDays(date: string, days: number): string {
   return at.toISOString().slice(0, 10)
 }
 
-/** "HH:MM" → 当天第几分钟（解析不出来时给默认值） */
+/** "HH:MM" → 当天第几分钟（格式或范围不对时给默认值；越界值不算合法时间） */
 export function minutesOfDay(hhmm: string, fallback: { hour: number; minute: number }): number {
-  const [h, m] = hhmm.split(':').map((part) => Number.parseInt(part, 10))
-  const hour = Number.isFinite(h) ? h : fallback.hour
-  const minute = Number.isFinite(m) ? m : fallback.minute
+  const matched = /^([01]?\d|2[0-3]):([0-5]\d)$/.exec(hhmm)
+  if (matched === null) return fallback.hour * 60 + fallback.minute
+  const hour = Number.parseInt(matched[1]!, 10)
+  const minute = Number.parseInt(matched[2]!, 10)
   return hour * 60 + minute
 }

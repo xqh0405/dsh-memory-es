@@ -177,6 +177,7 @@ cython_debug/
 
 # ---- dsh-memory-es 本地运行物 ----
 deploy/es/.env
+deploy/es/.env.bak-*
 # ---- 每人一份的 ES 凭据（scripts/init-user.sh 生成，含明文密码）----
 deploy/es/users/
 deploy/es-test/
@@ -260,3 +261,6 @@ scratch-coarse/
 
 # 星图素材的原始文件（已裁切/改名的副本在 panel/assets/skin/）
 sucai/
+
+# AgentTeams 运行态（任务簿、成员邮箱、归档快照）：协作中间物，不入库
+.agent-teams/

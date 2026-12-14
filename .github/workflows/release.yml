@@ -72,24 +72,18 @@ jobs:
 
             ### 本次更新
 
-            **写入正确性**
+            **修复（四条 P1）**
 
-            - `memory_update_status` 支持 `expected_revision` 乐观锁：读取时比对、写入时带 `if_seq_no`，冲突时一个字段都不写
-            - `memory_save` 写入后回读校验；不一致重写一次，仍不一致如实回报，不改变「已保存」的结论
+            - 时区/时间配置校验：`traits` / `journal` / `update` 的时区与 `at` 配置非法时在启动阶段报错；定时任务回调里的异常不再逃逸打崩进程
+            - 自更新 fail-closed：发行包模板解析失败或缺失时不再跳过索引体检直接安装，返回失败并保留旧代码
+            - 团队库 403 降级：个人库检索照常可用，`abstainOnLowConfidence` 在团队库不可读时也能生效；检索埋点记录实际检索范围
+            - 自动召回注入总超时：常驻（pinned）段与检索段共用同一个 `timeoutMs` deadline，不再出现约 2× 时间
+            - 新增对应回归测试（含旧代码交叉验证）
 
-            **检索与可见性**
+            **审计与批处理**
 
-            - 失效条目的过滤统一到 `buildFilters`，常驻注入与计数共用同一份查询
-            - 新增 `check:visibility` 静态检查：`src/` 内手写 status 过滤直接失败
-
-            **时间语义**
-
-            - 新增 `recorded_at`（写入时刻）与可选 `valid_from`（事实成立时间）
-            - `memory_search` 的 `as_of` 优先用 `valid_from`，老数据回落 `created_at`
-
-            **评测**
-
-            - README 新增「评测」：81 条中文 gold-set，R@5 90.5%（仅关键词）/ 94.6%（关键词+向量），p50 25/45ms、p95 31/54ms
+            - `promote-team` 晋升成功后补写 `memory_audit` 流水
+            - 新增 `scripts/bulk-apply.ts` 与解析器：逐条审计、`dry-run` 零写入、行内 `_index` 校验；支持 ES 原生 bulk 格式
 
             ---
 

@@ -785,7 +785,8 @@ export async function searchMemories(deps: SearchDeps, input: SearchInput): Prom
       // 阶段 11：归一化键（面板按簇统计）与本次返回的 memory_id（反查「被哪些问题命中过」）
       query_norm: normalizeQueryKey(query),
       hit_ids: hitIds.slice(0, MAX_RESULT_LIMIT),
-      scope,
+      // 埋点口径跟实际检索走：团队库 403 降级后不能仍记 personal+team / both
+      scope: effectiveScope,
       hits: hitCount,
       note,
       zero_hit: hitCount === 0,
@@ -845,6 +846,8 @@ export async function searchMemories(deps: SearchDeps, input: SearchInput): Prom
    */
   const confidenceOf = (target: Scope): ReturnType<typeof judgeConfidence> => {
     if (target === primaryScope) return verdict
+    // 没实际检索到的库（例如团队库 403 被降级跳过）不参与「所有库都低置信」判断
+    if (!settled.some((item) => item.scope === target)) return { low: false, reason: 'no-vector' }
     const scores = settled
       .filter((item) => item.route === 'knn' && item.scope === target)
       .flatMap((item) => item.hits.map((hit) => hit.score))
@@ -855,7 +858,11 @@ export async function searchMemories(deps: SearchDeps, input: SearchInput): Prom
       .sort((a, b) => b - a)[0] ?? 0
     return judgeConfidence({ top1: scores[0] ?? null, top2: scores[1] ?? null, bm25Top1: bm25 }, deps.confidence)
   }
-  const searchedScopes: Scope[] = scope === 'both' ? ['personal', 'team'] : [scope]
+  const searchedScopes: Scope[] = teamUnavailable
+    ? ['personal']
+    : scope === 'both'
+      ? ['personal', 'team']
+      : [scope]
   const allScopesLow = searchedScopes.every((target) => confidenceOf(target).low)
 
   // 召回质量开关（默认关）：判成低置信就拒答，而不是「照给 5 条 + 一句提示」。

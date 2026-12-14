@@ -133,7 +133,8 @@ export function isDue(
  * 从 `init-indices.sh` 里解析出各模板的字段定义。
  *
  * 格式固定：`es_quiet -X PUT "$ES/_index_template/<名字>" -d @- <<'JSON'` + JSON + 单独一行 `JSON`。
- * 解析失败（不是合法 JSON）就跳过那一段——解析是自更新的前置，宁可少判也不要误判。
+ * 解析失败（不是合法 JSON）先跳过那一段，但调用方必须用 `missingTemplates` 检查必填模板：
+ * 缺模板/空模板时自更新体检不可用，要 fail-closed 拒绝安装，不能当成「没有差异」。
  */
 export function parseTemplates(script: string): TemplateMap {
   const out: TemplateMap = {}
@@ -159,6 +160,17 @@ export function parseTemplates(script: string): TemplateMap {
     out[name] = properties as Record<string, FieldSpec>
   }
   return out
+}
+
+/**
+ * 必填模板是否缺失或为空。
+ * 返回空数组 = 四个模板齐全；非空 = 体检不可用（调用方必须 fail-closed，不能继续安装）。
+ */
+export function missingTemplates(templates: TemplateMap): string[] {
+  return Object.keys(TEMPLATE_TO_INDEX_KIND).filter((name) => {
+    const fields = templates[name]
+    return fields === undefined || Object.keys(fields).length === 0
+  })
 }
 
 /** 字段定义里「真正影响写入兼容性」的那几项；空对象按 object 处理 */
@@ -484,7 +496,10 @@ async function collectDiff(
   const typeChanges: Array<{ field: string; from: string; to: string }> = []
   for (const [templateName, kind] of Object.entries(TEMPLATE_TO_INDEX_KIND) as Array<[string, IndexKind]>) {
     const expected = templates[templateName]
-    if (expected === undefined) continue
+    if (expected === undefined || Object.keys(expected).length === 0) {
+      // 缺模板不能继续比：否则 collectDiff 会算出「没有差异」，成员实例据此跳过体检直接升级
+      throw new Error(`模板缺失或为空：${templateName}（自更新体检不可用）`)
+    }
     const index = indexes[kind]
     let current: Record<string, Record<string, unknown>> = {}
     try {
@@ -623,6 +638,16 @@ export async function runUpdate(deps: UpdateDeps): Promise<UpdateOutcome> {
       })
     }
     const templates = parseTemplates(readFileSync(templateScript, 'utf8'))
+    const missing = missingTemplates(templates)
+    if (missing.length > 0) {
+      // fail-closed：模板解析失败时宁可本轮不升级，也不能把「缺差异」当成「索引已就绪」
+      return finish({
+        action: 'failed',
+        reason: `自更新体检不可用：发行包 init-indices.sh 模板解析失败（缺 ${missing.join(', ')}），本轮不安装`,
+        localVersion: deps.localVersion,
+        releaseVersion: release.version,
+      })
+    }
     const { diffs, additions, typeChanges } = await collectDiff(templates, deps.indexes, deps.es, deps.log)
 
     const plan = planUpdate({

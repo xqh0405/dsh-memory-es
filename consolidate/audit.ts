@@ -29,6 +29,11 @@ export type AuditEvent =
   | 'dismissed'
   // 个人库独占的裁决（不写团队库）：也要留审计，否则事后答不了「为什么没晋升」
   | 'personal_only'
+  // 批量写入的"只改元数据/正文、状态不变"（domain 归一、topic_key 重算、标签对齐、正文合并）。
+  // 2026-12-11 整理（483→524）走 _bulk 时没有任何事件可记，事后只能靠归档反推；
+  // 补一个中性事件，语义是"这条文档被改过"，不冒充 promoted/merged/withdrawn。
+  // 面板按 event 原样展示（panel/index.js 的 auditors 不做白名单），所以能被读到。
+  | 'updated'
 
 export interface AuditEntry {
   event: AuditEvent

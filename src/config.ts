@@ -883,12 +883,53 @@ export function personalIndexName(config: Pick<ConfigType, 'index' | 'identity'>
   return `${config.index.personalPrefix}${config.identity.userId}`
 }
 
+/** 时区名是否可被 Intl 识别（空串/拼错都算无效） */
+function isValidTimeZone(value: string): boolean {
+  try {
+    new Intl.DateTimeFormat('en-US', { timeZone: value }).format(new Date())
+    return true
+  } catch {
+    return false
+  }
+}
+
+/** HH:MM 时间字符串是否合法（小时允许 1-2 位，与 minutesOfDay 口径一致） */
+function isValidClock(value: string): boolean {
+  return /^([01]?\d|2[0-3]):[0-5]\d$/.test(value)
+}
+
 /**
  * 配置自检。返回**问题列表**而不是抛错：调用方（apply）拼成一条消息抛出，
  * 测试可以直接断言列表内容。空数组 = 通过。
  */
 export function validateConfig(config: ConfigType): string[] {
   const problems: string[] = []
+  // 三个每日定时任务都按配置时区解释 at：时区/时间写错会让 Intl 在定时器回调里抛
+  // RangeError，导致未捕获异常打崩整个 dsh 进程——必须在启动时拦住。
+  const timeZones: Array<[string, unknown]> = [
+    ['traits.timeZone', config.traits?.timeZone],
+    ['journal.timeZone', config.journal?.timeZone],
+    ['update.timeZone', config.update?.timeZone],
+  ]
+  for (const [label, value] of timeZones) {
+    if (value === undefined) continue
+    if (typeof value !== 'string' || !isValidTimeZone(value)) {
+      const shown = typeof value === 'string' ? `「${value}」` : String(JSON.stringify(value))
+      problems.push(`${label} 不是合法的 IANA 时区（当前 ${shown}）`)
+    }
+  }
+  const clocks: Array<[string, unknown]> = [
+    ['traits.at', config.traits?.at],
+    ['journal.at', config.journal?.at],
+    ['update.at', config.update?.at],
+  ]
+  for (const [label, value] of clocks) {
+    if (value === undefined) continue
+    if (typeof value !== 'string' || !isValidClock(value)) {
+      const shown = typeof value === 'string' ? `「${value}」` : String(JSON.stringify(value))
+      problems.push(`${label} 必须是 HH:MM 格式（当前 ${shown}）`)
+    }
+  }
   if (!config.identity.userId || config.identity.userId.trim() === '') {
     problems.push('identity.userId 是必填项（本次部署代表哪个用户）')
   }

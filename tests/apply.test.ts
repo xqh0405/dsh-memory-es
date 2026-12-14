@@ -11,7 +11,7 @@ import assert from 'node:assert/strict'
 import { mkdtempSync, readFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { describe, test } from 'node:test'
+import { describe, mock, test } from 'node:test'
 
 import { Config, type ConfigType } from '../src/config.ts'
 import { apply, inject, name } from '../src/index.ts'
@@ -701,6 +701,211 @@ describe('apply · 注入的分数门槛（2026-11-05 实测：闲聊也 note=ok
       assert.equal(records[0].top1Score, 0.73, '分数要落盘，调 minScore 时才有依据')
     } finally {
       await fake.close()
+    }
+  })
+})
+
+describe('apply · 注入总超时（P1-4：pinned 与检索共用同一个 deadline）', () => {
+  const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
+  const sleepOrClose = (res: { once: (event: string, cb: () => void) => void }, ms: number) =>
+    new Promise<void>((resolve) => {
+      const timer = setTimeout(resolve, ms)
+      res.once('close', () => {
+        clearTimeout(timer)
+        resolve()
+      })
+    })
+  const pinnedHit = (id: string) => ({
+    _id: id,
+    _score: 1,
+    _source: {
+      memory_id: id,
+      content: '常驻记忆',
+      memory_type: 'fact',
+      domain: 'general',
+      importance: 'critical',
+      updated_at: '2026-11-01T00:00:00.000Z',
+    },
+  })
+
+  test('pinned 与检索串行时总耗时受单个 deadline 约束，记录为 timeout 且常驻仍注入', async () => {
+    const fake = await startFakeEs(async (req, res) => {
+      res.on('error', () => {})
+      if (req.path.startsWith('/api/embed')) {
+        sendJson(res, 200, { embeddings: [[0.1, 0.2, 0.3, 0.4]] })
+        return
+      }
+      if (req.path.includes('/_msearch')) {
+        // NDJSON 请求体不能先 JSON.parse；按路径先分支（审计发现的测试 bug）
+        await sleepOrClose(res, 600)
+        if (!res.destroyed && !res.writableEnded) {
+          const lines = req.body.trim().split('\n')
+          const count = Math.max(0, Math.floor(lines.length / 2))
+          sendJson(res, 200, {
+            responses: Array.from({ length: count }, () => ({
+              took: 1,
+              hits: { total: { value: 0, relation: 'eq' }, hits: [] },
+            })),
+          })
+        }
+        return
+      }
+      const body = req.body === '' ? {} : (JSON.parse(req.body) as Record<string, unknown>)
+      if (Array.isArray(body.sort)) {
+        // pinned 路：200ms 返回一条常驻记忆
+        await sleepOrClose(res, 200)
+        if (!res.destroyed && !res.writableEnded) {
+          sendJson(res, 200, { took: 1, hits: { total: { value: 1, relation: 'eq' }, hits: [pinnedHit('p1')] } })
+        }
+        return
+      }
+      await sleepOrClose(res, 600)
+      if (!res.destroyed && !res.writableEnded) {
+        sendJson(res, 200, { took: 1, hits: { total: { value: 0, relation: 'eq' }, hits: [] } })
+      }
+    }, { rawMsearch: true })
+
+    try {
+      const tmpDir = mkdtempSync(join(tmpdir(), 'mem-deadline-'))
+      const logPath = join(tmpDir, 'recall-inject.jsonl')
+      const harness = fakeCtx()
+      apply(
+        harness.ctx as never,
+        baseConfig({
+          es: { url: fake.url, caCertPath: '', requestTimeoutMs: 1000 },
+          embedding: { url: fake.url, model: 'bge-m3', dims: 4 },
+          confidence: { floorTop1: 0, midBandFloor: 0, autoPassTop1: 0, minMargin: 0, minBm25: 0 },
+          recallInject: { enabled: true, timeoutMs: 400, logPath } as never,
+        }),
+      )
+      for (const listener of harness.listeners.filter((l) => l.event === 'agent/inbox/inserted')) {
+        listener.handler({ agent: { id: 'a1' }, message: { content: [{ type: 'text', text: '测试注入总超时' }] } } as never)
+      }
+      const assemble = harness.listeners.find((l) => l.event === 'system-prompt/assemble')!
+      const assembly = { sections: [], contexts: [], tools: [], variables: {} }
+      const startedAt = Date.now()
+      const result = await callable(assemble.handler)(assembly, { agent: { id: 'a1' } }, async () => assembly)
+      const elapsed = Date.now() - startedAt
+      // 修复前：pinned 200ms + 检索自己的 400ms timeout ≈ 600ms；修复后应 ≈400ms
+      assert.ok(elapsed < 540, `总耗时应受单个 400ms deadline 约束，实际 ${elapsed}ms`)
+      assert.equal(result.sections.some((section) => section.name === 'dsh-memory-es-recall'), true, '常驻段仍应注入')
+      const records = readFileSync(logPath, 'utf8').trim().split('\n').map((line) => JSON.parse(line) as Record<string, unknown>)
+      assert.equal(records.length, 1)
+      assert.equal(records[0].outcome, 'timeout', '检索应在 deadline 到点时超时，而不是正常返回')
+      assert.equal(records[0].pinnedInjected, 1)
+      assert.ok(Number(records[0].ms) < 540, `记录耗时也要体现 deadline，实际 ${String(records[0].ms)}ms`)
+    } finally {
+      await fake.close()
+    }
+  })
+
+  test('pinned 自身卡死超过 deadline：快速返回、不注入常驻段', async () => {
+    const fake = await startFakeEs(async (req, res) => {
+      res.on('error', () => {})
+      if (req.path.startsWith('/api/embed')) {
+        sendJson(res, 200, { embeddings: [[0.1, 0.2, 0.3, 0.4]] })
+        return
+      }
+      if (req.path.includes('/_msearch')) {
+        await sleepOrClose(res, 600)
+        if (!res.destroyed && !res.writableEnded) {
+          const lines = req.body.trim().split('\n')
+          const count = Math.max(0, Math.floor(lines.length / 2))
+          sendJson(res, 200, {
+            responses: Array.from({ length: count }, () => ({
+              took: 1,
+              hits: { total: { value: 0, relation: 'eq' }, hits: [] },
+            })),
+          })
+        }
+        return
+      }
+      const body = req.body === '' ? {} : (JSON.parse(req.body) as Record<string, unknown>)
+      if (Array.isArray(body.sort)) {
+        await sleepOrClose(res, 800)
+        if (!res.destroyed && !res.writableEnded) {
+          sendJson(res, 200, { took: 1, hits: { total: { value: 1, relation: 'eq' }, hits: [pinnedHit('p1')] } })
+        }
+        return
+      }
+      await sleepOrClose(res, 600)
+      if (!res.destroyed && !res.writableEnded) {
+        sendJson(res, 200, { took: 1, hits: { total: { value: 0, relation: 'eq' }, hits: [] } })
+      }
+    }, { rawMsearch: true })
+
+    try {
+      const tmpDir = mkdtempSync(join(tmpdir(), 'mem-deadline-pin-'))
+      const logPath = join(tmpDir, 'recall-inject.jsonl')
+      const harness = fakeCtx()
+      apply(
+        harness.ctx as never,
+        baseConfig({
+          es: { url: fake.url, caCertPath: '', requestTimeoutMs: 1000 },
+          embedding: { url: fake.url, model: 'bge-m3', dims: 4 },
+          confidence: { floorTop1: 0, midBandFloor: 0, autoPassTop1: 0, minMargin: 0, minBm25: 0 },
+          recallInject: { enabled: true, timeoutMs: 400, logPath } as never,
+        }),
+      )
+      for (const listener of harness.listeners.filter((l) => l.event === 'agent/inbox/inserted')) {
+        listener.handler({ agent: { id: 'a1' }, message: { content: [{ type: 'text', text: '测试 pinned 卡死' }] } } as never)
+      }
+      const assemble = harness.listeners.find((l) => l.event === 'system-prompt/assemble')!
+      const assembly = { sections: [], contexts: [], tools: [], variables: {} }
+      const startedAt = Date.now()
+      const result = await callable(assemble.handler)(assembly, { agent: { id: 'a1' } }, async () => assembly)
+      const elapsed = Date.now() - startedAt
+      assert.ok(elapsed < 540, `pinned 卡死也应在单个 deadline 内返回，实际 ${elapsed}ms`)
+      assert.equal(result.sections.length, 0, 'pinned 超时后不应注入')
+      const records = readFileSync(logPath, 'utf8').trim().split('\n').map((line) => JSON.parse(line) as Record<string, unknown>)
+      assert.equal(records.length, 1)
+      assert.equal(records[0].pinnedInjected, 0)
+      assert.equal(records[0].outcome, 'timeout')
+    } finally {
+      await fake.close()
+    }
+  })
+})
+
+describe('apply · 定时器异常不外抛（P1-1：配置时区运行期被改坏也不能打崩进程）', () => {
+  test('traits/update 定时回调里的 RangeError 被 try/catch 接住', async () => {
+    mock.timers.enable({ apis: ['setTimeout', 'setInterval'] })
+    try {
+      const tmpDir = mkdtempSync(join(tmpdir(), 'mem-timer-'))
+      const harness = fakeCtx()
+      const warnings: string[] = []
+      const ctxObj = harness.ctx as { logger: (name: string) => Record<string, unknown> }
+      const originalLogger = ctxObj.logger
+      ctxObj.logger = (name: string) => {
+        const base = originalLogger(name)
+        return {
+          ...base,
+          warn: (format: string, ...args: unknown[]) => {
+            warnings.push(renderLog(format, args))
+          },
+        }
+      }
+      const cfg = baseConfig({
+        // update 默认关；这里打开以便验证 updateTick 的 try/catch 也覆盖 isDue 的同步异常
+        update: { enabled: true, timeZone: 'Asia/Shanghai', at: '06:00', dir: tmpDir } as never,
+      })
+      apply(harness.ctx as never, cfg)
+      // 模拟运行期配置对象被改坏：校验已在启动时通过
+      cfg.traits.timeZone = 'Asia/Shanghia'
+      cfg.journal.timeZone = 'Asia/Shanghia'
+      cfg.update.timeZone = 'Asia/Shanghia'
+      assert.doesNotThrow(() => mock.timers.tick(90_000))
+      await Promise.resolve()
+      assert.ok(
+        warnings.some((line) => line.includes('traits: 定时检查异常')),
+        `traits 定时器异常应被捕获并记录；实际告警：${warnings.join(' | ')}`,
+      )
+      assert.ok(
+        warnings.some((line) => line.includes('update: 检查/更新失败')),
+        `update 定时器异常应被捕获并记录；实际告警：${warnings.join(' | ')}`,
+      )
+    } finally {
+      mock.timers.reset()
     }
   })
 })

@@ -66,8 +66,21 @@ if [ "$(git rev-parse HEAD^{tree})" = "$(git rev-parse "$PARENT^{tree}")" ]; the
 fi
 
 # ── 2. 脱敏扫描 ────────────────────────────────────────────────
-# 只看「要推上去的新增行」，排除体积大且无信息量的产物与本地状态目录。
+# 只看「要推上去的新增行」：公开侧排除清单里的文件既不进公开树，也不参与扫描
+# （否则内部记录里的内网地址会误拦公开推送）。
+EXCLUDE_FILE="${PUBLIC_EXCLUDE:-.state/public-exclude.txt}"
+EXCLUDE_ARGS=()
+if [ -f "$EXCLUDE_FILE" ]; then
+  while IFS= read -r f; do
+    [ -n "$f" ] || continue
+    case "$f" in \#*) continue ;; esac
+    f="${f%/}"
+    EXCLUDE_ARGS+=(":(exclude)$f" ":(exclude)$f/**")
+  done < "$EXCLUDE_FILE"
+fi
+# 排除体积大且无信息量的产物与本地状态目录。
 DIFF=$(git diff --unified=0 "$PARENT"..HEAD -- . \
+  "${EXCLUDE_ARGS[@]}" \
   ':(exclude)dist' ':(exclude).state' ':(exclude).npm-cache-tmp' \
   ':(exclude)package-lock.json' ':(exclude)scripts/push-github.sh' 2>/dev/null || true)
 # 排除本脚本自身：它就是脱敏规则的载体，必然含有这些模式字面量。
@@ -115,7 +128,7 @@ FULL_MESSAGE="${MESSAGE}"$'\n\n'"本次包含："$'\n'"${BODY}"
 echo "== 将要推送到 $REMOTE/$BRANCH 的一条记录 =="
 printf '%s\n' "$FULL_MESSAGE"
 echo "== 变更规模 =="
-git diff --shortstat "$PARENT"..HEAD
+git diff --shortstat "$PARENT"..HEAD -- . "${EXCLUDE_ARGS[@]}"
 echo
 
 # ── 4. 生成 squash commit 并推送 ───────────────────────────────
