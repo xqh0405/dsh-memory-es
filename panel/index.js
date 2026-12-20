@@ -5095,4 +5095,8 @@ export {
   EDITABLE,
 }
 
-export const inject = ['webServer', 'configEditor']
+// DSH 0.3 起服务对象是可追踪代理：调用 connection.admit() 会访问
+// connection.authentication，插件必须把这两个依赖都声明在 inject 里，
+// 否则会抛 "cannot get property \"connection.authentication\" without inject"，
+// 面板路由表现为 401（前端提示「/memory-es/api 路由未注册」）。
+export const inject = ['webServer', 'configEditor', 'connection', 'connection.authentication']

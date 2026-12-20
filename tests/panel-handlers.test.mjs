@@ -294,6 +294,11 @@ test('admitRequest：没有 connection 服务时失败关闭（503），不能�
   assert.equal(admitRequest(broken, {}), 401)
 })
 
+test('面板依赖注入必须包含 connection 与 connection.authentication（DSH 0.3）', () => {
+  assert.ok(panel.inject.includes('connection'), '缺少 connection 注入会取不到鉴权服务')
+  assert.ok(panel.inject.includes('connection.authentication'), 'DSH 0.3 调 connection.admit 时需要子服务注入，否则会抛 without inject')
+})
+
 // ── 写盘类型：布尔字段绝不能变成字符串（2026-10-26 线上报错复现）──
 test('coerceFieldValue：字段定义说了算，客户端传 type=string 也按 boolean 转', () => {
   const { coerceFieldValue, fieldTypeOf } = panel
