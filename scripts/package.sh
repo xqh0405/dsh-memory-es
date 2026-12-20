@@ -137,7 +137,7 @@ cat >"$STAGE/README-INSTALL.md" <<MD
 | 内存 ≥ 4 GB（ES heap 2g + Ollama ~1.2g） | ES 单节点 + 中文向量模型 | \`mem_limit 6g\` 起不来，日志报 OOMKilled |
 | 出网（仅首次） | 拉 ES 镜像 + IK 分词插件（release.infinilabs.com） | 可手动放 \`es/deploy/es/plugins/analysis-ik\` 后重跑 |
 | Ollama + \`bge-m3\`（1024 维） | 向量检索；没有它只剩 BM25 | 自检 05 会 FAIL，功能降级但可用 |
-| Node.js ≥ 22 + dsh | 插件本身 | \`install.sh\` 装不了 |
+| Node.js 24.22.3+（24.x）或 26.13.1+ + dsh ≥ 0.3.0-rc.2 | 插件本身 | \`install.sh\` 装不了 |
 | 一个 ES 账号目录 | 一人一索引 ACL | \`es/setup.sh --user <uid>\` 会建 |
 
 ## 装（插件 + 面板，单包，一条命令）

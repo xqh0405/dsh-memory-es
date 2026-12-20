@@ -1,6 +1,6 @@
 # dsh-memory-es
 
-**当前版本：0.7.13** · **DSH 版本：≥ 0.1.0**（`engines.dsh`；当前在 **0.2.2-rc.5** 上运行）
+**当前版本：0.8.1** · **DSH 版本：≥ 0.3.0-rc.2**（`engines.dsh`；当前在 **0.3.0-rc.2** 上运行）
 
 DSH（DeepSeek Harness）的记忆插件：用 Elasticsearch 做存储与检索，给 AI 助手一套跨会话、可检索、可治理的双层记忆——**个人记忆库**负责「我记得你」，**团队知识库**负责「我们踩过的坑」，两者可以互相晋升、彼此隔离。
 
@@ -89,7 +89,7 @@ cd dsh-memory-es-<版本>
 ./install.sh --dsh-home /data/dsh   # dsh 跑在容器里时（root 执行再加 --owner node）
 ```
 
-前置条件：Linux + Docker（`docker compose` v2）、内存 ≥ 4 GB、Node.js ≥ 22 + dsh ≥ 0.1.0（`engines.dsh`，当前实测版本 0.2.2-rc.5）；向量检索还需要 Ollama 与 `bge-m3`（没有它只剩关键词检索）。首次起 ES 要出网拉镜像与中文分词插件。
+前置条件：Linux + Docker（`docker compose` v2）、内存 ≥ 4 GB、Node.js 24.22.3+（24.x）或 26.13.1+、dsh ≥ 0.3.0-rc.2（`engines.dsh`，当前实测版本 0.3.0-rc.2）；向量检索还需要 Ollama 与 `bge-m3`（没有它只剩关键词检索）。首次起 ES 要出网拉镜像与中文分词插件。
 
 **没有 ES 的机器**（第一次装）再跑一条，把库和账号一起备好：
 
@@ -153,7 +153,7 @@ node scripts/eval-cjk-goldset.ts --config <你的 cordis.patch.yml> --json out.j
 
 ## 版本
 
-当前 **0.7.13**。版本号是 `X.Y.Z` 纯数字，唯一来源是 `package.json`：
+当前 **0.8.1**。版本号是 `X.Y.Z` 纯数字，唯一来源是 `package.json`：
 
 ```bash
 scripts/version.sh              # 看当前版本

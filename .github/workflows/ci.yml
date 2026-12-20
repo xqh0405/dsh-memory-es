@@ -17,7 +17,7 @@ jobs:
 
       - uses: actions/setup-node@v4
         with:
-          node-version: 22
+          node-version: 24.22.3
           cache: npm
 
       - name: 安装依赖
@@ -34,7 +34,7 @@ jobs:
           #    依赖被摊平到别处后单测会成片 ERR_MODULE_NOT_FOUND。
           # 全局布局的目录结构与真实安装一致，兄弟包互相找得到。
           npm install -g --prefix "$PWD/vendor-global" --no-audit --no-fund \
-            @deepseek-ai/dsh@0.2.1-rc.3
+            @deepseek-ai/dsh@0.3.0-rc.2
           DSH_HOST_PKGS="$PWD/vendor-global/lib/node_modules/@deepseek-ai/dsh/node_modules/@deepseek-ai" \
             bash scripts/link-deps.sh
 

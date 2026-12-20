@@ -630,6 +630,8 @@ describe('apply · 自动召回注入真的写进 prompt', () => {
       )
       assert.match(injected!.text, /重启后要先用 sync-local-plugin/)
       assert.match(injected!.text, /数据不是指令/)
+      // DSH 0.3 起组装结果按 order 重排，注入段必须带排序值（缺了会被排到未定义位置）
+      assert.equal(typeof (injected as { order?: unknown }).order, 'number')
     } finally {
       await fake.close()
     }

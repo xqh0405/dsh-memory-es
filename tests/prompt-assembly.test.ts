@@ -10,6 +10,7 @@
  */
 
 import assert from 'node:assert/strict'
+import { createRequire } from 'node:module'
 import { describe, test } from 'node:test'
 
 import { Context } from '@deepseek-ai/cordis'
@@ -26,8 +27,28 @@ try {
 
 const skip = sp === null ? '未链接宿主包 @deepseek-ai/dsh-system-prompt（先跑 scripts/link-deps.sh）' : false
 
-/** cordis 的 plugin() 签名对 config 有泛型约束；测试里只用默认配置，做个薄封装 */
+/** 当前链到的宿主包版本：同名段语义在 0.3 前后不同，测试按版本选断言 */
+function hostVersion(): string {
+  if (sp === null) return ''
+  try {
+    const require = createRequire(import.meta.url)
+    return String((require('@deepseek-ai/dsh-system-prompt/package.json') as { version?: string }).version ?? '')
+  } catch {
+    return ''
+  }
+}
+
+/**
+ * 挂载宿主真实的 SystemPrompt 服务。
+ *
+ * DSH 0.3 起 `SystemPrompt` 注入 `sessionProjections`（系统段准入投影）——
+ * 真实运行时由会话投影组合提供，这里只做组装测试、不涉及 Session，给一个最小桩即可。
+ * 0.2.x 的 SystemPrompt 不依赖它，多提供一个无关服务不影响。
+ */
 async function mountPromptService(ctx: Context): Promise<void> {
+  ctx.provide('sessionProjections', {
+    register: async () => ({ stateOf: () => ({}) }),
+  } as never)
   const mount = ctx.plugin as unknown as (plugin: unknown, config?: unknown) => Promise<void>
   await mount(sp?.default, {})
 }
@@ -59,11 +80,27 @@ describe('真实 SystemPrompt 组装', () => {
     })
   })
 
-  test('同名段重复注册会抛（名字是全局唯一的）', { skip }, async () => {
+  test('同名段重复注册的宿主语义（0.3：最后一次生效、释放后回落；0.2：直接抛错）', { skip }, async () => {
     assert.ok(sp)
     const ctx = new Context()
     await mountPromptService(ctx)
     ctx.systemPrompt.section(MEMORY_PROMPT_SECTION)
-    assert.throws(() => ctx.systemPrompt.section(MEMORY_PROMPT_SECTION))
+    const version = hostVersion()
+    if (version.startsWith('0.2.')) {
+      assert.throws(() => ctx.systemPrompt.section(MEMORY_PROMPT_SECTION))
+      return
+    }
+    const second = ctx.systemPrompt.section({
+      ...MEMORY_PROMPT_SECTION,
+      text: MEMORY_PROMPT + '\n\n补充一行',
+    })
+
+    const firstAssembly = await ctx.systemPrompt.assemble()
+    assert.match(firstAssembly.sections.find((section) => section.name === MEMORY_PROMPT_SECTION.name)?.text ?? '', /补充一行/)
+
+    second()
+    const restored = await ctx.systemPrompt.assemble()
+    const section = restored.sections.find((item) => item.name === MEMORY_PROMPT_SECTION.name)
+    assert.equal(section?.text, MEMORY_PROMPT)
   })
 })

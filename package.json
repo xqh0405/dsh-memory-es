@@ -1,6 +1,6 @@
 {
   "name": "dsh-memory-es",
-  "version": "0.7.13",
+  "version": "0.8.1",
   "description": "DSH 记忆插件：Elasticsearch 双层记忆库（团队知识 + 个人记忆）",
   "keywords": [
     "dsh",
@@ -39,8 +39,8 @@
     "persona"
   ],
   "engines": {
-    "dsh": ">=0.1.0",
-    "node": ">=20"
+    "dsh": ">=0.3.0-rc.2",
+    "node": "^24.22.3 || >=26.13.1"
   },
   "dsh": {
     "bundle": {

@@ -30,6 +30,14 @@ import { dshMemoryDataDir } from './sessions.ts'
 export const RECALL_SECTION_NAME = 'dsh-memory-es-recall'
 
 /**
+ * 注入块在 system prompt 里的排序位置。
+ *
+ * DSH 0.3 起系统提示组装要求每段都带 `order`，并在 waterfall 之后按 `order` 排序；
+ * 取大于宿主内置段最大 order（10200）的值，保持 0.2 时代「追加在所有段最后」的位置。
+ */
+export const RECALL_SECTION_ORDER = 10300
+
+/**
  * 短指令白名单：这些消息**不携带「要查什么」**，检索必然低置信。
  *
  * 2026-11-15 巡检实测（近 3 天 1177 次注入检索）：

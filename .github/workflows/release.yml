@@ -20,7 +20,7 @@ jobs:
 
       - uses: actions/setup-node@v4
         with:
-          node-version: 22
+          node-version: 24.22.3
           cache: npm
 
       - name: 安装依赖
@@ -32,7 +32,7 @@ jobs:
           # 四个孤立 peer 缺事件表、平铺装又会让 dsh-tools 的兄弟包找不到。
           # 版本必须与运行宿主一致。
           npm install -g --prefix "$PWD/vendor-global" --no-audit --no-fund \
-            @deepseek-ai/dsh@0.2.1-rc.3
+            @deepseek-ai/dsh@0.3.0-rc.2
           DSH_HOST_PKGS="$PWD/vendor-global/lib/node_modules/@deepseek-ai/dsh/node_modules/@deepseek-ai" \
             bash scripts/link-deps.sh
 
@@ -72,18 +72,12 @@ jobs:
 
             ### 本次更新
 
-            **修复（四条 P1）**
+            **DSH 0.3 适配（0.8.1）**
 
-            - 时区/时间配置校验：`traits` / `journal` / `update` 的时区与 `at` 配置非法时在启动阶段报错；定时任务回调里的异常不再逃逸打崩进程
-            - 自更新 fail-closed：发行包模板解析失败或缺失时不再跳过索引体检直接安装，返回失败并保留旧代码
-            - 团队库 403 降级：个人库检索照常可用，`abstainOnLowConfidence` 在团队库不可读时也能生效；检索埋点记录实际检索范围
-            - 自动召回注入总超时：常驻（pinned）段与检索段共用同一个 `timeoutMs` deadline，不再出现约 2× 时间
-            - 新增对应回归测试（含旧代码交叉验证）
-
-            **审计与批处理**
-
-            - `promote-team` 晋升成功后补写 `memory_audit` 流水
-            - 新增 `scripts/bulk-apply.ts` 与解析器：逐条审计、`dry-run` 零写入、行内 `_index` 校验；支持 ES 原生 bulk 格式
+            - 自动召回注入段补齐 `order` 字段（DSH 0.3 起 `AssembledSection` 必填，组装后按 `order` 重排），保持排在所有内置段之后
+            - `system-prompt/assemble` 监听器类型对齐到 `PromptPresentation`
+            - 测试适配：`SystemPrompt` 挂载提供 `sessionProjections` 桩；同名段重复注册按 0.3 语义断言
+            - 运行环境基线：dsh ≥ 0.3.0-rc.2、Node.js 24.22.3+（24.x）或 26.13.1+；CI / Release 固定 DSH 0.3.0-rc.2
 
             ---
 

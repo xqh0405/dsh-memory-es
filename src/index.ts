@@ -13,7 +13,7 @@
 import type { Context as CordisContext } from '@deepseek-ai/cordis'
 import type ToolRegistry from '@deepseek-ai/dsh-tools'
 import type SystemPrompt from '@deepseek-ai/dsh-system-prompt'
-import type { AssembleContext, PromptAssembly } from '@deepseek-ai/dsh-system-prompt'
+import type { AssembleContext, PromptPresentation } from '@deepseek-ai/dsh-system-prompt'
 
 import { readFileSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
@@ -36,7 +36,7 @@ import { classifyUserMessage, extractUserText, MoodEventThrottle } from './mood-
 import { createRecallObserver, createShadowWriter, resolveShadowPath } from './recall-shadow.ts'
 import { createLocalModelWriter, createReranker, resolveLocalModelsLogPath } from './local-models.ts'
 import { createLocalChat } from './local-chat.ts'
-import { classifyInjectError, composeInjection, isShortCommand, normalizePinnedHits, passesInjectGate, pinnedSearchBody, PINNED_FETCH_SIZE, RECALL_SECTION_NAME, resolveInjectPath, resolveModelBudget, shouldSkipRepeatInjection, type DroppedItem, type InjectRecord } from './recall-inject.ts'
+import { classifyInjectError, composeInjection, isShortCommand, normalizePinnedHits, passesInjectGate, pinnedSearchBody, PINNED_FETCH_SIZE, RECALL_SECTION_NAME, RECALL_SECTION_ORDER, resolveInjectPath, resolveModelBudget, shouldSkipRepeatInjection, type DroppedItem, type InjectRecord } from './recall-inject.ts'
 import { readMood, writeMood } from './memory/mood.ts'
 import { isDue, readUpdateState, runUpdate, type UpdateDeps } from './update.ts'
 import { setUpdateDeps } from './update-runtime.ts'
@@ -1505,10 +1505,10 @@ export function apply(ctx: Context, config: ConfigType): void {
       const dispose = ctx.on(
         'system-prompt/assemble',
         async (
-          _assembly: PromptAssembly,
+          _assembly: PromptPresentation,
           context: AssembleContext,
-          next: () => Promise<PromptAssembly>,
-        ): Promise<PromptAssembly> => {
+          next: () => Promise<PromptPresentation>,
+        ): Promise<PromptPresentation> => {
           const assembly = await next()
           // AssembleContext 的公开类型只有 scope/signal；运行时由 dsh-agent 带上 agent
           // （宿主实现是 `assembleContextFor(agent, signal)`，context.agent 就是完整 Agent）
@@ -1530,12 +1530,12 @@ export function apply(ctx: Context, config: ConfigType): void {
           const text = await recall(query, agentId, seq, modelId)
           if (text === '') return assembly
 
+          // 赋值给变量而不是直接写字面量：0.2.x 的 AssembledSection 还没有 order 字段，
+          // 直接写字面量会触发多余属性检查；0.3 起 order 必填，两种宿主都能通过类型检查。
+          const recallSection = { name: RECALL_SECTION_NAME, order: RECALL_SECTION_ORDER, text, interpolate: false }
           return {
             ...assembly,
-            sections: [
-              ...assembly.sections,
-              { name: RECALL_SECTION_NAME, text, interpolate: false },
-            ],
+            sections: [...assembly.sections, recallSection],
           }
         },
       )
