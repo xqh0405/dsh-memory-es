@@ -72,12 +72,17 @@ jobs:
 
             ### 本次更新
 
-            **DSH 0.3 适配（0.8.1）**
+            **0.8.2 修复：DSH 0.3 面板路由鉴权**
+
+            - 面板路由插件 `inject` 补齐 `connection` 与 `connection.authentication`，修复 DSH 0.3.0-rc.2 下 `/memory-es/api/*` 全部 401（前端提示「会话可能已过期，或 /memory-es/api 路由未注册」）
+            - 回归单测：`panel-handlers` 断言注入依赖
+            - 运行环境基线不变：dsh ≥ 0.3.0-rc.2、Node.js 24.22.3+（24.x）或 26.13.1+
+
+            **DSH 0.3 适配（0.8.1 起）**
 
             - 自动召回注入段补齐 `order` 字段（DSH 0.3 起 `AssembledSection` 必填，组装后按 `order` 重排），保持排在所有内置段之后
             - `system-prompt/assemble` 监听器类型对齐到 `PromptPresentation`
-            - 测试适配：`SystemPrompt` 挂载提供 `sessionProjections` 桩；同名段重复注册按 0.3 语义断言
-            - 运行环境基线：dsh ≥ 0.3.0-rc.2、Node.js 24.22.3+（24.x）或 26.13.1+；CI / Release 固定 DSH 0.3.0-rc.2
+            - 测试适配：`SystemPrompt` 挂载提供 `sessionProjections` 桩；同名段重复注册按宿主版本断言
 
             ---
 
