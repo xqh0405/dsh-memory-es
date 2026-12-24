@@ -9,7 +9,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 SRC="${DSH_HOST_PKGS:-/usr/local/lib/node_modules/@deepseek-ai/dsh/node_modules/@deepseek-ai}"
 DST="$ROOT/node_modules/@deepseek-ai"
-PKGS=(cordis schemastery dsh-tools dsh-system-prompt)
+PKGS=(cordis cosmokit schemastery dsh-tools dsh-system-prompt)
 
 if [ ! -d "$SRC" ]; then
   echo "找不到 dsh 宿主包目录：$SRC"

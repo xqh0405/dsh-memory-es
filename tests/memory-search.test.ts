@@ -141,6 +141,7 @@ describe('searchMemories 编排', () => {
       assert.equal(result.note, 'ok')
       assert.equal(result.degraded, false)
       assert.equal(result.filtered, false)
+      assert.equal(result.state, 'ok')
       assert.deepEqual(result.hits.map((item) => item.source), ['personal', 'team'])
       assert.equal(result.hits[0].memory_id, 'm-p1')
       assert.match(result.text, /^1\. \[personal·fact/)
@@ -366,6 +367,7 @@ describe('searchMemories 编排', () => {
         domain: ['lottery-cloud', 'backup-server'],
       })
       assert.equal(result.filtered, true)
+      assert.equal(result.state, 'filtered', '有结果但带收窄条件 → state=filtered')
       const body = h.bodyOf(TEAM_INDEX, 'bm25') as {
         query: { bool: { filter: Array<Record<string, unknown>> } }
       }
@@ -1200,11 +1202,13 @@ describe('结果是否被 limit 截断（只给结构化字段，不进正文）
       const cut = await searchMemories(h.deps(), { query: 'q', scope: 'personal', limit: 2 })
       assert.equal(cut.hits.length, 2)
       assert.equal(cut.truncated, true, '返回条数用满上限时必须标出来')
+      assert.equal(cut.state, 'truncated')
       // 检索段裁剪是正常设计，正文不提示（否则每轮都是噪声）
       assert.doesNotMatch(cut.text, /截断|还有更多/)
 
       const roomy = await searchMemories(h.deps(), { query: 'q', scope: 'personal', limit: 5 })
       assert.equal(roomy.truncated, false, '没被截断就不该标')
+      assert.equal(roomy.state, 'ok')
     } finally {
       await h.fake.close()
     }
@@ -1216,6 +1220,7 @@ describe('结果是否被 limit 截断（只给结构化字段，不进正文）
       const empty = await searchMemories(h.deps(), { query: 'q', scope: 'personal' })
       assert.equal(empty.note, 'no_match')
       assert.equal(empty.truncated, false)
+      assert.equal(empty.state, 'empty')
     } finally {
       await h.fake.close()
     }

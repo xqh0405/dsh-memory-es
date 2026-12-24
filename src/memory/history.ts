@@ -38,6 +38,8 @@ export interface HistoryDeps {
   writeMode?: WriteMode
   now?: () => Date
   log?: (event: Record<string, unknown>) => void
+  /** 阶段 51：回滚成功（恢复旧版并归档后继）后通知注入缓存失效 */
+  onRolledBack?: () => void
 }
 
 export interface RollbackOutcome {
@@ -143,6 +145,8 @@ export async function rollbackTo(deps: HistoryDeps, targetId: string): Promise<R
       { status: 'archived', updated_at: now.toISOString() },
       { refresh: 'wait_for' },
     )
+    // 阶段 51：后继已先归档，缓存先失效一次（第二步失败也不能继续注入旧版本）
+    deps.onRolledBack?.()
   }
   await deps.writer.update(
     index,
@@ -151,6 +155,7 @@ export async function rollbackTo(deps: HistoryDeps, targetId: string): Promise<R
     { refresh: 'wait_for' },
   )
 
+  deps.onRolledBack?.()
   log({ tool: 'history', event: 'rollback', restored: targetId, retired: successorId })
   return {
     memory_id: targetId,

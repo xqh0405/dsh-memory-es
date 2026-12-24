@@ -22,6 +22,7 @@ import { defineTool } from '@deepseek-ai/dsh-tools'
 
 import { normalizeContent, sha256Hex } from '../fragment.ts'
 import { checkAdmission } from './admission.ts'
+import { unsupportedKeyValues, type SourceSupportMode } from './sourceSupport.ts'
 import type { MemoryStoreDeps } from './common.ts'
 import { assertWriteAllowed, loadOwnedDoc, nowIso, personalIndexFor } from './common.ts'
 
@@ -51,6 +52,10 @@ export interface DistillDeps extends MemoryStoreDeps {
   now?: () => Date
   /** 重建向量用；不可用时保留旧向量（降级，不阻塞改写） */
   embed?: { embed(text: string): Promise<number[]> } | null
+  /** 阶段 51：正文改写成功后通知注入缓存失效（旧文本与旧向量都该被重新检索） */
+  onDistilled?: () => void
+  /** 阶段 55：改写结果关键值是否必须出现在原文（缺省 off；生产按配置传 loose/strict） */
+  sourceSupport?: SourceSupportMode
 }
 
 export async function distillMemory(deps: DistillDeps, input: DistillInput): Promise<DistillResult> {
@@ -77,6 +82,19 @@ export async function distillMemory(deps: DistillDeps, input: DistillInput): Pro
   }
 
   const original = typeof current.source.content === 'string' ? current.source.content : ''
+  // 阶段 55：改写不能凭空造出原文没有的硬关键值（数字/路径/长英文词）；不通过直接拒写
+  const supportMode = deps.sourceSupport ?? 'off'
+  if (supportMode !== 'off') {
+    for (const candidate of [content, (input.summary ?? '').trim()].filter((value) => value !== '')) {
+      const unsupported = unsupportedKeyValues(candidate, original, supportMode)
+      if (unsupported.length > 0) {
+        // 错误文案不拼具体 token：这里发生在写入/日志之前，token 可能本身就是敏感值
+        throw new Error(
+          `蒸馏结果包含 ${unsupported.length} 处原文没有的关键值，已拒绝写入；原条目保持不变`,
+        )
+      }
+    }
+  }
   // 防线：蒸馏不等于丢信息。正文缩到原文的 30% 以下时，要求显式确认（避免"写了一句话就标 done"）
   if (original.length > 200 && content.length < original.length * 0.3) {
     log({
@@ -127,6 +145,7 @@ export async function distillMemory(deps: DistillDeps, input: DistillInput): Pro
   }
 
   const written = await deps.writer.update(index, current.id, patch, { refresh: 'wait_for' })
+  deps.onDistilled?.()
 
   log({
     tool: 'distill',

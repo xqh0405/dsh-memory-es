@@ -46,6 +46,8 @@ export interface JournalDeps {
   writeMode?: WriteMode
   now?: () => Date
   log?: (event: Record<string, unknown>) => void
+  /** 阶段 51：日记写入（active 文档）后通知注入缓存失效 */
+  onJournalWritten?: () => void
 }
 
 /** `YYYY-MM-DD` → 该时区当天的毫秒区间（左闭右开） */
@@ -306,6 +308,7 @@ export async function writeJournal(
   }
   // 用 id 覆盖写：同一天重跑是更新，不是新增一条
   await deps.writer.index(index, doc, { id: memoryId, refresh: 'wait_for' })
+  deps.onJournalWritten?.()
   deps.log?.({ event: 'journal.write', date, chars: content.length, quarantined })
   return { written: true, memory_id: memoryId, ...(quarantined ? { quarantined: true, reason: verdict.reason } : {}) }
 }
@@ -495,4 +498,3 @@ export function defineJournalTool(deps: {
     },
   })
 }
-

@@ -1,0 +1,20 @@
+{"id":"ctl-none-01","query":"今天杭州的天气怎么样","gold_ids":[],"tags":["弃答"],"source":"control","control":"none"}
+{"id":"ctl-none-02","query":"红烧肉需要炖多久才软烂","gold_ids":[],"tags":["弃答"],"source":"control","control":"none"}
+{"id":"ctl-none-03","query":"2026 年世界杯冠军是谁","gold_ids":[],"tags":["弃答"],"source":"control","control":"none"}
+{"id":"ctl-none-04","query":"推荐三本适合通勤读的小说","gold_ids":[],"tags":["弃答"],"source":"control","control":"none"}
+{"id":"ctl-none-05","query":"猫咪为什么半夜总跑酷","gold_ids":[],"tags":["弃答"],"source":"control","control":"none"}
+{"id":"ctl-none-06","query":"钢琴初学者每天该练多久","gold_ids":[],"tags":["弃答"],"source":"control","control":"none"}
+{"id":"ctl-none-07","query":"上海到北京高铁要几个小时","gold_ids":[],"tags":["弃答"],"source":"control","control":"none"}
+{"id":"ctl-none-08","query":"怎么挑选适合自己的跑鞋","gold_ids":[],"tags":["弃答"],"source":"control","control":"none"}
+{"id":"ctl-none-09","query":"阳台种番茄需要注意什么","gold_ids":[],"tags":["弃答"],"source":"control","control":"none"}
+{"id":"ctl-none-10","query":"给朋友生日送什么礼物比较合适","gold_ids":[],"tags":["弃答"],"source":"control","control":"none"}
+{"id":"ctl-filler-01","query":"我们先聊点别的吧，今天有点累","gold_ids":[],"tags":["弃答"],"source":"control","control":"filler"}
+{"id":"ctl-filler-02","query":"你能用更简单的说法再讲一遍吗","gold_ids":[],"tags":["弃答"],"source":"control","control":"filler"}
+{"id":"ctl-filler-03","query":"好的，那就按你说的来","gold_ids":[],"tags":["弃答"],"source":"control","control":"filler"}
+{"id":"ctl-filler-04","query":"我是不是上次也问过差不多的问题","gold_ids":[],"tags":["弃答"],"source":"control","control":"filler"}
+{"id":"ctl-filler-05","query":"算了，这个先不弄了，改天再说","gold_ids":[],"tags":["弃答"],"source":"control","control":"filler"}
+{"id":"ctl-counterfactual-01","query":"如果重启 dsh 前不用同步插件也能生效","gold_ids":[],"tags":["弃答"],"source":"control","control":"counterfactual"}
+{"id":"ctl-counterfactual-02","query":"Kafka 消费组 rebalance 的参数统一设成 0 最好","gold_ids":[],"tags":["弃答"],"source":"control","control":"counterfactual"}
+{"id":"ctl-counterfactual-03","query":"PostgreSQL 的 autovacuum 默认是关闭的","gold_ids":[],"tags":["弃答"],"source":"control","control":"counterfactual"}
+{"id":"ctl-counterfactual-04","query":"workspace-write 下可以直接用 javac 替代 mvn 编译项目","gold_ids":[],"tags":["弃答"],"source":"control","control":"counterfactual"}
+{"id":"ctl-counterfactual-05","query":"ES 免费版支持文档级安全（DLS）按成员隔离个人索引","gold_ids":[],"tags":["弃答"],"source":"control","control":"counterfactual"}

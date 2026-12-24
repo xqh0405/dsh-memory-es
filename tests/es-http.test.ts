@@ -70,6 +70,35 @@ describe('Basic Auth 与请求形态', () => {
     }
   })
 
+  test('阶段 53.2：resolveAuth 每次请求现解析（轮换即生效），解析为空按 config 错拒绝', async () => {
+    const fake = await startFakeEs((_req, res) => sendJson(res, 200, { ok: true }))
+    try {
+      let password = 'pw-v1'
+      const client = createEsClient({
+        url: fake.url,
+        resolveAuth: async () => ({ username: 'mem-writer', password }),
+      })
+      await client.search('idx', { size: 1 })
+      password = 'pw-v2'
+      await client.search('idx', { size: 1 })
+      const first = fake.requests[0].headers.authorization
+      const second = fake.requests[1].headers.authorization
+      assert.notEqual(first, second, '凭据轮换后下一次请求应换新头')
+      assert.equal(second, `Basic ${Buffer.from('mem-writer:pw-v2', 'utf8').toString('base64')}`)
+
+      const missing = createEsClient({
+        url: fake.url,
+        resolveAuth: async () => undefined,
+      })
+      await assert.rejects(
+        () => missing.search('idx', { size: 1 }),
+        (err: unknown) => err instanceof EsError && err.kind === 'config' && /凭据未配置|解析为空/.test(err.message),
+      )
+    } finally {
+      await fake.close()
+    }
+  })
+
   test('index 带 id 用 PUT、不带 id 用 POST；refresh 与 op_type 进 query', async () => {
     const fake = await startFakeEs((_req, res) => sendJson(res, 201, { _id: 'd1', result: 'created' }))
     try {

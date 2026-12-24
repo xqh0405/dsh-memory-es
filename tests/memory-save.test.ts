@@ -664,9 +664,14 @@ describe('阶段 37：去重回执带 try_instead', () => {
   test('置顶成功时不给 supersede 建议（没有需要修正的东西）', async () => {
     const { fake } = await startSaveFake({ duplicate: { memoryId: 'existing-1' } })
     try {
-      const result = await saveMemory(makeDeps(fake), { content: '一条事实', pinned: true })
+      const reasons: string[] = []
+      const result = await saveMemory(
+        makeDeps(fake, { onInvalidated: (reason) => reasons.push(reason) }),
+        { content: '一条事实', pinned: true },
+      )
       assert.equal(result.try_instead, undefined)
       assert.match(result.text, /已按本次要求置为常驻/)
+      assert.deepEqual(reasons, ['save-pinned-upgrade'], '去重分支升级 pinned 后必须通知注入缓存失效')
     } finally {
       await fake.close()
     }
@@ -779,6 +784,56 @@ describe('阶段 38：并发写入的幂等补偿', () => {
         saveMemory(deps, { content: '内容乙' }),
       ])
       assert.equal(docs.size, 2, `shas=${shas.join(',')} docs=${[...docs.keys()].join(',')} writes=${writes.join(' | ')}`)
+    } finally {
+      await fake.close()
+    }
+  })
+
+  test('阶段 54 / E9：同一内容重放两次只写一条（content_sha256 即幂等键）', async () => {
+    const { fake, docs, writes } = await startStateful()
+    try {
+      let seq = 0
+      const deps = makeDeps(fake, { newId: () => `idem-${++seq}` })
+      const first = await saveMemory(deps, { content: '幂等重放的一条事实' })
+      const second = await saveMemory(deps, { content: '幂等重放的一条事实' })
+      assert.equal(first.status, 'created')
+      assert.equal(second.status, 'merged')
+      assert.equal(second.memory_id, first.memory_id)
+      assert.equal(docs.size, 1, `重放不应产生第二条，实际 ${docs.size}（writes=${writes.length}）`)
+    } finally {
+      await fake.close()
+    }
+  })
+
+  test('阶段 54 / E9：写序无关——两条事实按两种顺序写入，最终集合一致', async () => {
+    const run = async (order: readonly string[]) => {
+      const { fake, docs } = await startStateful()
+      try {
+        let seq = 0
+        const deps = makeDeps(fake, { newId: () => `ord-${++seq}` })
+        for (const content of order) await saveMemory(deps, { content })
+        return [...docs.values()].map((doc) => String(doc.content)).sort()
+      } finally {
+        await fake.close()
+      }
+    }
+    const forward = await run(['第一条事实：重启前先同步', '第二条事实：改动后要跑全量测试'])
+    const reverse = await run(['第二条事实：改动后要跑全量测试', '第一条事实：重启前先同步'])
+    assert.deepEqual(forward, reverse)
+    assert.equal(forward.length, 2)
+
+    // 同一份存储上把顺序重放一遍：应全部命中去重（merged），不产生新条目
+    const { fake, docs } = await startStateful()
+    try {
+      let seq = 0
+      const deps = makeDeps(fake, { newId: () => `replay-${++seq}` })
+      await saveMemory(deps, { content: '事实甲：写序无关' })
+      await saveMemory(deps, { content: '事实乙：重放幂等' })
+      const replayA = await saveMemory(deps, { content: '事实乙：重放幂等' })
+      const replayB = await saveMemory(deps, { content: '事实甲：写序无关' })
+      assert.equal(replayA.status, 'merged')
+      assert.equal(replayB.status, 'merged')
+      assert.equal(docs.size, 2, '逆序重放不应新增')
     } finally {
       await fake.close()
     }

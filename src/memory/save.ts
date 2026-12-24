@@ -217,6 +217,11 @@ export interface SaveDeps {
     /** 调用方（当前会话）的模型路由；蒸馏留空时用它，做到"用你正在用的模型" */
     route?: { provider: string; model: string }
   }) => void
+  /**
+   * 阶段 51：去重分支的补写（升级 pinned）或并发去重删除让读路径结果变化时，
+   * 通知注入缓存失效。主保存路径仍由 onSaved 触发（那里还负责排队蒸馏）。
+   */
+  onInvalidated?: (reason: string) => void
   /** 取消信号（来自 exec.signal） */
   signal?: AbortSignal
   /** F2 注入源（来自 identity.userId） */
@@ -644,6 +649,7 @@ async function dedupeAfterWrite(
     // 并发双方可能都判断自己该删；已经不存在就是已经合并过了
     if (!(err instanceof EsError && err.kind === 'not_found')) throw err
   }
+  deps.onInvalidated?.('save-dedupe-delete')
   return earliest
 }
 
@@ -727,6 +733,7 @@ export async function saveMemory(deps: SaveDeps, input: SaveInput): Promise<Save
       if (verdict.ok) {
         await deps.writer.update(index, existingId, { pinned: true, updated_at: nowIso(now) }, { refresh: 'wait_for', signal: deps.signal })
         pinnedUpgraded = true
+        deps.onInvalidated?.('save-pinned-upgrade')
         log({ tool: 'save', user: deps.userId, ms: Date.now() - startedAt, deduped: true, pinned_upgraded: true })
       } else {
         pinnedBlocked = verdict

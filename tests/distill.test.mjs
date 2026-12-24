@@ -42,7 +42,7 @@ function fakes(doc, opts = {}) {
 }
 
 test('正常改写：写 content/summary/keywords、标 done、重建向量', async () => {
-  const { deps, patches } = fakes({ content: '原来那段很长的原文', user_id: USER, status: 'active', promote_state: 'none' })
+  const { deps, patches } = fakes({ content: '原来那段很长的原文：数字 42、路径 /a/b、版本 1.2.3', user_id: USER, status: 'active', promote_state: 'none' })
   const result = await distillMemory(deps, {
     memory_id: 'm1',
     content: '改写后：保留全部关键信息（含数字 42、路径 /a/b、版本 1.2.3）',
@@ -68,7 +68,7 @@ test('正常改写：写 content/summary/keywords、标 done、重建向量', as
 // 对蒸馏后正文再 memory_save 不去重（产生副本），对原始正文保存却命中旧 sha 回「已存在」。
 test('改写后同步 content_sha256 / content_exact（去重键与正文不能脱钩）', async () => {
   const { normalizeContent, sha256Hex } = await import('../src/fragment.ts')
-  const { deps, patches } = fakes({ content: '旧正文', user_id: USER, status: 'active' })
+  const { deps, patches } = fakes({ content: '旧正文 /a/b 版本 1.2.3', user_id: USER, status: 'active' })
   const rewritten = '改写后：保留 identifier /a/b 与版本 1.2.3'
   await distillMemory(deps, { memory_id: 'm1', content: rewritten })
 
@@ -103,6 +103,38 @@ test('改写结果含凭据 → 拒绝写入（准入不能在蒸馏这一步被
     /命中写入准入/,
   )
   assert.equal(patches.length, 0, '拒绝了就不该有写入')
+})
+
+test('阶段 55：改写含原文没有的关键值 → 拒绝写入；sourceSupport=off 放行', async () => {
+  const { deps, patches } = fakes({ content: '原文：超时 5s', user_id: USER, status: 'active' })
+  await assert.rejects(
+    () => distillMemory({ ...deps, sourceSupport: 'loose' }, {
+      memory_id: 'm1',
+      content: '改写后超时变成 999s',
+      summary: '摘要含 nginx',
+    }),
+    /原文没有的关键值/,
+  )
+  assert.equal(patches.length, 0, '校验不过不能写入')
+  const ok = await distillMemory({ ...deps, sourceSupport: 'off' }, {
+    memory_id: 'm1',
+    content: '改写后超时变成 999s',
+  })
+  assert.equal(ok.distill_state, 'done')
+  assert.equal(patches.length, 1, 'off 时按旧行为放行')
+})
+
+test('阶段 55：summary 含原文没有的关键值也会拒绝（不能只查 content）', async () => {
+  const { deps, patches } = fakes({ content: '原文：超时 5s', user_id: USER, status: 'active' })
+  await assert.rejects(
+    () => distillMemory({ ...deps, sourceSupport: 'loose' }, {
+      memory_id: 'm1',
+      content: '改写后仍为超时 5s',
+      summary: '摘要提到 nginx',
+    }),
+    /原文没有的关键值/,
+  )
+  assert.equal(patches.length, 0)
 })
 
 test('embedding 不可用时降级：仍然写成 done，但不写 embedding', async () => {

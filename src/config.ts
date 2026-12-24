@@ -11,13 +11,24 @@
 
 import { readFileSync } from 'node:fs'
 
+import type { Volatile } from '@deepseek-ai/cosmokit'
 import z from '@deepseek-ai/schemastery'
+import { isValidCredentialRef } from './credentials.ts'
+import type { SourceSupportMode } from './memory/sourceSupport.ts'
 
 // 置信阈值的唯一来源在 search.ts（实现与默认值放在一起，避免两处漂移）
 import { DEFAULT_CONFIDENCE } from './memory/search.ts'
 import type { WriteMode } from './memory/save.ts'
 import { DEFAULT_RANKING } from './fragment.ts'
 import type { PersonaTier } from './prompt.ts'
+
+/** 读取 volatile 配置值；兼容测试/旧调用里手写的普通配置对象（没有 .get()） */
+function configValue<T>(value: T | Volatile<T> | undefined): T | undefined {
+  if (value !== null && typeof value === 'object' && typeof (value as { get?: unknown }).get === 'function') {
+    return (value as Volatile<T>).get() as unknown as T
+  }
+  return value as T | undefined
+}
 
 export interface ConfigType {
   es: {
@@ -45,15 +56,24 @@ export interface ConfigType {
      */
     username: string
     password: string
+    /** 阶段 53.2：凭据引用（POSIX 环境变量名）；非空时优先于明文 password */
+    usernameRef: string
+    passwordRef: string
     /** 该账号是否有团队库写权限（= 能不能审核）。false 时面板隐藏审核台 */
     teamWrite: boolean
     readUsername: string
     readPassword: string
+    readUsernameRef: string
+    readPasswordRef: string
     writerUsername: string
     writerPassword: string
+    writerUsernameRef: string
+    writerPasswordRef: string
     /** 整理/审核身份（对 team_knowledge 与 memory_audit 有写权限）；面板的审核动作要用 */
     consolidatorUsername: string
     consolidatorPassword: string
+    consolidatorUsernameRef: string
+    consolidatorPasswordRef: string
   }
   embedding: {
     url: string
@@ -71,16 +91,18 @@ export interface ConfigType {
   }
   prompt: {
     /** 阶段 12：引用格式要求（默认关） */
-    citation: boolean
+    citation: Volatile<boolean>
   }
   retrieval: {
     topK: number
     rrfK: number
     limit: number
     /** 阶段 12：同一 domain 最多几条（0 = 关闭） */
-    maxPerDomain: number
+    maxPerDomain: Volatile<number>
     /** 阶段 12：缺省详略（full / summary） */
-    defaultDetail: string
+    defaultDetail: Volatile<string>
+    /** 阶段 12：低置信拒答开关（面板可调，热生效） */
+    abstainOnLowConfidence?: Volatile<boolean>
     /**
      * 阶段 39：是否排除已失效条目（`valid_until < now`）。默认 true。
      * 回滚开关：设为 false 等于回到「只看 status」的旧行为。
@@ -103,7 +125,7 @@ export interface ConfigType {
   /** 排序乘子（阶段 2） */
   ranking: {
     /** 阶段 12：效用信号强度（0 = 关闭） */
-    utilityWeight: number
+    utilityWeight: Volatile<number>
     importanceWeight: number
     hitWeight: number
     recencyWeight: number
@@ -124,7 +146,7 @@ export interface ConfigType {
     minBm25: number
   }
   defaults: {
-    domain: string
+    domain: Volatile<string>
   }
   /** 阶段 24：治理开关包（本轮只做写开关） */
   governance: {
@@ -161,7 +183,9 @@ export interface ConfigType {
     /** 模型路由；留空 = 用宿主第一个可用模型 */
     provider: string
     model: string
-    timeoutMs: number
+    timeoutMs: Volatile<number>
+    /** 阶段 55：蒸馏结果关键值是否必须在原文出现（off/loose/strict） */
+    sourceSupport: SourceSupportMode
   }
   /** 阶段 40：自动记忆捕获（回合结束后后台抽取；默认关） */
   autoCapture: {
@@ -178,12 +202,14 @@ export interface ConfigType {
     timeoutMs: number
     /** 是否先试本地小模型；false = 直接走云端（2026-11-28 用户指定：自动捕获只走云端） */
     localFirst: boolean
+    /** 阶段 55：抽取事实关键值是否必须在对话原文出现（off/loose/strict） */
+    sourceSupport: SourceSupportMode
   }
   /** 阶段 9：写入准入屏障（凭据 / 检索原文再摄取 → 隔离待审） */
   admission: {
     enabled: boolean
-    similarEnabled: boolean
-    similarScore: number
+    similarEnabled: Volatile<boolean>
+    similarScore: Volatile<number>
     recentMax: number
     recentTtlMinutes: number
   }
@@ -209,9 +235,9 @@ export interface ConfigType {
     /** 解释 at 的时区；容器常跑在 UTC，靠它才能让 02:30 真的是北京时间 */
     timeZone: string
     /** 回看多少天的记忆 */
-    days: number
+    days: Volatile<number>
     /** 每天最多写几条新候选（跨多次运行累计，按 created_at 算当天） */
-    maxPerDay: number
+    maxPerDay: Volatile<number>
     /**
      * 待审存量上限（用户 2026-11-03 定：超过 20 条就不再增长）。
      * 与 maxPerDay 的区别：那是「今天写了几条」的增量闸，这是「一共攒了几条」的存量闸。
@@ -219,11 +245,11 @@ export interface ConfigType {
      */
     maxPending: number
     /** 单次模型返回的候选上限（再多也只是排队等人工审） */
-    maxOutput: number
+    maxOutput: Volatile<number>
     /** 同义判定的 kNN 余弦阈值，越高越严 */
-    dedupMinScore: number
+    dedupMinScore: Volatile<number>
     /** 锚定条目的判重阈值（更严） */
-    dedupMinScoreAnchored: number
+    dedupMinScoreAnchored: Volatile<number>
   }
   /** 阶段 9.5：每日回顾（把一天的对话压成一段，写进「日记」的回顾栏） */
   journal: {
@@ -254,14 +280,14 @@ export interface ConfigType {
   /** 阶段 17 P0-1：自动召回真注入（与影子同口径，但真写进 system prompt） */
   recallInject: {
     enabled: boolean
-    timeoutMs: number
-    maxItems: number
-    maxChars: number
+    timeoutMs: Volatile<number>
+    maxItems: Volatile<number>
+    maxChars: Volatile<number>
     /**
      * 短指令短路（2026-11-15）：`继续`/`提交`/`ok` 这类消息跳过检索段、只注 pinned。
      * 实测这类 query 的 top1 恒在 0.695~0.743（< midBandFloor 0.76）→ 必然低置信。
      */
-    shortCommandSkip: boolean
+    shortCommandSkip: Volatile<boolean>
     /**
      * 同一轮只注入一次（2026-11-18）。
      *
@@ -270,17 +296,17 @@ export interface ConfigType {
      * 打开后只在每轮首个 step 注入，后续 step 落盘 `skipped_same_turn` 并跳过。
      * **默认关**：assemble 每 step 重建 prompt，跳过就等于后续 step 看不到这段记忆。
      */
-    turnOnce: boolean
+    turnOnce: Volatile<boolean>
     sectionOrder: number
     cacheTtlMs: number
     /** top1 的向量相似度门槛；低于它不注入（note=ok 分不出闲聊与相关） */
-    minScore: number
+    minScore: Volatile<number>
     /** 每次注入尝试的 JSONL 落盘路径；留空 = $DSH_HOME/memory-es/recall-inject.jsonl */
     logPath: string
     /** 阶段 20：embedding 预热（消息到达即 embed，assemble 时命中缓存） */
     prewarm: {
-      enabled: boolean
-      timeoutMs: number
+      enabled: Volatile<boolean>
+      timeoutMs: Volatile<number>
       cacheTtlMs: number
       maxEntries: number
     }
@@ -290,15 +316,15 @@ export interface ConfigType {
      * 与检索段的区别是**它不看 query**：pinned=true 且 active 的条目每轮都在，
      * 占一份独立预算（不挤检索段的 maxChars）。
      */
-    pinnedEnabled: boolean
-    pinnedMaxChars: number
+    pinnedEnabled: Volatile<boolean>
+    pinnedMaxChars: Volatile<number>
     /**
      * 按 reader 模型覆盖注入预算（默认空表 = 全部模型用 maxItems / maxChars）。
      *
      * 为什么单独一张表：外部实证里弱模型给多了反而更差，但「哪个模型算弱」不能由程序猜，
      * 必须显式配。匹配先精确、再按模型 id 前缀取最长命中。
      */
-    modelBudgets: Array<{ model: string; maxItems?: number; maxChars?: number }>
+    modelBudgets: Volatile<Array<{ model: string; maxItems?: number; maxChars?: number }>>
   }
   /**
    * 自更新（2026-11-11）。
@@ -357,7 +383,9 @@ function defaultPersonaSeed(): string {
   }
 }
 
-export const Config: z<ConfigType> = z.object({
+// 注意：带 .volatile() 的字段输出是 Volatile<T>，与输入类型不同，所以这里不写 z<ConfigType> 注解，
+// 由 schema 推导输入/输出类型；ConfigType 仍是运行时配置的快照接口。
+export const Config = z.object({
   es: z.object({
     url: z.string().default('https://127.0.0.1:9200')
       .description('ES 地址；只绑回环，不要对公网开 9200。'),
@@ -402,6 +430,22 @@ export const Config: z<ConfigType> = z.object({
     // 单账号模式：一人一个 ES 账号（mem-user-<uid>），个人库读写 + 团队库按 teamWrite 决定
     username: z.string().default(''),
     password: z.string().default(''),
+    usernameRef: z.string().default('')
+      .description('单账号用户名的凭据引用（POSIX 环境变量名，从 DSH 凭据存储/环境解析）；非空时优先于 username。'),
+    passwordRef: z.string().default('')
+      .description('单账号密码的凭据引用（POSIX 环境变量名）；非空时优先于 password，且每次请求重解析（轮换即生效）。'),
+    readUsernameRef: z.string().default('')
+      .description('只读身份用户名的凭据引用；非空时优先于 readUsername。'),
+    readPasswordRef: z.string().default('')
+      .description('只读身份密码的凭据引用；非空时优先于 readPassword。'),
+    writerUsernameRef: z.string().default('')
+      .description('写身份用户名的凭据引用；非空时优先于 writerUsername。'),
+    writerPasswordRef: z.string().default('')
+      .description('写身份密码的凭据引用；非空时优先于 writerPassword。'),
+    consolidatorUsernameRef: z.string().default('')
+      .description('整理身份用户名的凭据引用；非空时优先于 consolidatorUsername。'),
+    consolidatorPasswordRef: z.string().default('')
+      .description('整理身份密码的凭据引用；非空时优先于 consolidatorPassword。'),
     teamWrite: z.boolean().default(false),
   }),
   embedding: z.object({
@@ -426,15 +470,18 @@ export const Config: z<ConfigType> = z.object({
   }).default({}),
   prompt: z.object({
     citation: z.boolean().default(false)
-      .description('阶段 12「命中后供给」：要求模型引用记忆时标明出处（默认关；会改变回答风格，未做生成侧 A/B 前不默认开）。'),
+      .description('阶段 12「命中后供给」：要求模型引用记忆时标明出处（默认关；会改变回答风格，未做生成侧 A/B 前不默认开）。')
+      .volatile(),
   }),
   retrieval: z.object({
     topK: z.number().step(1).default(20)
       .description('每一路（BM25 / kNN）取的候选数。'),
     maxPerDomain: z.number().step(1).default(0)
-      .description('阶段 12 结果多样化：同一 domain 最多保留几条（0 = 关闭，默认关）。'),
+      .description('阶段 12 结果多样化：同一 domain 最多保留几条（0 = 关闭，默认关）。')
+      .volatile(),
     defaultDetail: z.string().default('full')
-      .description('阶段 12 缺省详略：full（正文 500 字）或 summary（摘要 + 120 字，省 70%+ token，需要时用 memory_get 展开）。实测 30 条查询正文从 107k 降到 29k 字符。'),
+      .description('阶段 12 缺省详略：full（正文 500 字）或 summary（摘要 + 120 字，省 70%+ token，需要时用 memory_get 展开）。实测 30 条查询正文从 107k 降到 29k 字符。')
+      .volatile(),
     rrfK: z.number().step(1).default(60)
       .description('RRF 融合常数。'),
     limit: z.number().step(1).default(8)
@@ -451,7 +498,8 @@ export const Config: z<ConfigType> = z.object({
         + 'strip 无收益、whole 掉 2.7 点、fuzzy 掉 1.3 点，所以默认全关；'
         + '留作以后有更大 gold-set 时的对照实验开关，不要凭「听起来合理」打开。'),
     abstainOnLowConfidence: z.boolean().default(false)
-      .description('召回质量：候选区分度不足时拒答（返回空），而不是「照给几条 + 一句提示」。默认关；2026-11-02 A/B 实测开它后 43 条契约 should 失败 10 → 3，零误伤。'),
+      .description('召回质量：候选区分度不足时拒答（返回空），而不是「照给几条 + 一句提示」。默认关；2026-11-02 A/B 实测开它后 43 条契约 should 失败 10 → 3，零误伤。')
+      .volatile(),
     synonyms: z.dict(z.string(), z.string()).default({})
       .description('查询扩展表（口语/中文 → 书面/英文），BM25 与向量两路都用。默认空；A/B 实测单独开 should 失败 10 → 8，与拒答同开 10 → 1。'),
     /**
@@ -526,11 +574,13 @@ export const Config: z<ConfigType> = z.object({
     moodWeight: z.number().default(DEFAULT_RANKING.moodWeight)
       .description('阶段 6.3 情绪一致召回：score × (1 + moodWeight × 相似度)。0 = 关闭；只提权不降权，未标 valence 的条目不参与。'),
     utilityWeight: z.number().default(DEFAULT_RANKING.utilityWeight)
-      .description('阶段 12 效用信号：score × (1 + utilityWeight × log1p(confirmed_use − corrections))。0 = 关闭（默认）；负效用不惩罚。与 hitWeight（流行度）语义不同，替换与否由评测决定。'),
+      .description('阶段 12 效用信号：score × (1 + utilityWeight × log1p(confirmed_use − corrections))。0 = 关闭（默认）；负效用不惩罚。与 hitWeight（流行度）语义不同，替换与否由评测决定。')
+      .volatile(),
   }),
   defaults: z.object({
     domain: z.string().default('general')
-      .description('memory_save 未显式给 domain 时的缺省值；建议按项目填（如 lottery-cloud）。'),
+      .description('memory_save 未显式给 domain 时的缺省值；建议按项目填（如 lottery-cloud）。')
+      .volatile(),
   }),
   /**
    * 阶段 24：治理开关包。本轮只做「写开关」——敏感硬黑名单、域外只回清单、
@@ -591,7 +641,9 @@ export const Config: z<ConfigType> = z.object({
     enabled: z.boolean().default(false),
     provider: z.string().default(''),
     model: z.string().default(''),
-    timeoutMs: z.number().default(30_000),
+    timeoutMs: z.number().default(30_000).volatile(),
+    sourceSupport: z.union([z.const('off'), z.const('loose'), z.const('strict')]).default('loose')
+      .description('阶段 55：蒸馏改写结果里的硬关键值（数字/路径/长英文词）必须出现在原文；loose 默认只查硬值，strict 连短英文词也查，off 关闭。'),
     /**
      * 阶段 D：蒸馏改走本地网关。**默认关**，关时走原来的 `ctx.llm` 路由。
      * 本地返回空正文或失败 → **回落云端**（D2），不会把空串当结果写库。
@@ -636,6 +688,8 @@ export const Config: z<ConfigType> = z.object({
     localFirst: z.boolean().default(false)
       .description('是否先试本地小模型再回落云端。默认 false：自动捕获直接走云端'
         + '（本地模型未配凭据时会先吃一次 401，白等一轮）。'),
+    sourceSupport: z.union([z.const('off'), z.const('loose'), z.const('strict')]).default('loose')
+      .description('阶段 55：自动捕获抽取的事实关键值必须出现在对话原文；loose 只查数字/路径/长英文词，strict 连短英文词也查，off 关闭。'),
   }).default({}),
   /**
    * 阶段 9：写入准入屏障。
@@ -648,9 +702,11 @@ export const Config: z<ConfigType> = z.object({
     enabled: z.boolean().default(true)
       .description('准入屏障总开关：凭据形态 + 「检索原文再摄取」命中即写 status=quarantine（不丢弃）。'),
     similarEnabled: z.boolean().default(true)
-      .description('近似去重提示：库里有 cos ≥ similarScore 的条目时回 similar_to，不阻塞写入。'),
+      .description('近似去重提示：库里有 cos ≥ similarScore 的条目时回 similar_to，不阻塞写入。')
+      .volatile(),
     similarScore: z.number().default(0.85)
-      .description('近似去重的余弦阈值；与建边的 maxScore 同源但语义不同（那边是「不连边」，这边是「提示一句」）。'),
+      .description('近似去重的余弦阈值；与建边的 maxScore 同源但语义不同（那边是「不连边」，这边是「提示一句」）。')
+      .volatile(),
     recentMax: z.number().step(1).default(20)
       .description('召回缓存每个用户保留几条最近命中（供「原样再摄取」判定）。'),
     recentTtlMinutes: z.number().step(1).default(30)
@@ -686,7 +742,7 @@ export const Config: z<ConfigType> = z.object({
       .description('每天几点之后跑（HH:MM）；按 timeZone 解释，不是容器的本地时区。'),
     timeZone: z.string().default('Asia/Shanghai')
       .description('解释 at 的时区。容器通常跑在 UTC，默认按北京时间算，否则 02:30 会变成 10:30。'),
-    days: z.number().step(1).min(1).max(90).default(14),
+    days: z.number().step(1).min(1).max(90).default(14).volatile(),
     /**
      * 每天最多写几条候选。
      *
@@ -695,7 +751,8 @@ export const Config: z<ConfigType> = z.object({
      * 5 条是「一天认真看一遍能看完」的量。
      */
     maxPerDay: z.number().step(1).min(1).max(50).default(5)
-      .description('每天最多写几条新候选（跨多次运行累计）。默认 5。'),
+      .description('每天最多写几条新候选（跨多次运行累计）。默认 5。')
+      .volatile(),
     /**
      * 待审存量上限（用户 2026-11-03 定：待审核不能超过 20 条，超过不继续增长）。
      *
@@ -706,11 +763,14 @@ export const Config: z<ConfigType> = z.object({
     maxPending: z.number().step(1).min(1).max(200).default(20)
       .description('待审自述候选的存量上限；pending 达到它就不再提炼。默认 20。'),
     maxOutput: z.number().step(1).min(1).max(20).default(5)
-      .description('单次模型返回的候选上限，超出部分丢弃。默认 5。'),
+      .description('单次模型返回的候选上限，超出部分丢弃。默认 5。')
+      .volatile(),
     dedupMinScore: z.number().min(0.7).max(0.99).default(0.85)
-      .description('同义判定阈值（kNN 余弦），越高越严。默认 0.85（2026-11-14 由 0.88 下调：实测真同义改写落在 0.8688~0.8730，0.88 放过了全部重复）。'),
+      .description('同义判定阈值（kNN 余弦），越高越严。默认 0.85（2026-11-14 由 0.88 下调：实测真同义改写落在 0.8688~0.8730，0.88 放过了全部重复）。')
+      .volatile(),
     dedupMinScoreAnchored: z.number().min(0.6).max(0.99).default(0.82)
-      .description('锚定条目的判重阈值（更严，锚点=已定稿）。默认 0.82。'),
+      .description('锚定条目的判重阈值（更严，锚点=已定稿）。默认 0.82。')
+      .volatile(),
   }),
   // 阶段 9.5：每日回顾。默认开，但只在有足够对话时才真的调模型（少于 3 轮直接跳过）
   journal: z.object({
@@ -772,16 +832,20 @@ export const Config: z<ConfigType> = z.object({
       .description('单次注入检索的硬超时（毫秒）；超时 = 这一轮不注入，静默跳过、不报错。'
         + '默认 500 而不是 1500：125 上单次热路径 44~65ms，但 11 个容器共享一个 -np 1 的 Ollama，'
         + '队列被批量补向量占住时 3 秒都不回（2026-11-05 实测 13 条观测 11 条 timeout）。'
-        + '超时的正确反应是「这轮没记忆」，不是让用户白等。'),
+        + '超时的正确反应是「这轮没记忆」，不是让用户白等。')
+      .volatile(),
     maxItems: z.number().step(1).min(1).max(10).default(3)
-      .description('注入条数上限；与影子 recallShadow.maxItems 保持一致，这样影子数据可以直接预估真实体积。'),
+      .description('注入条数上限；与影子 recallShadow.maxItems 保持一致，这样影子数据可以直接预估真实体积。')
+      .volatile(),
     maxChars: z.number().step(1).min(100).default(600)
-      .description('注入正文的字符预算（按检索顺序累加）。实测 3 条约 363 字符 ≈ 181 token。'),
+      .description('注入正文的字符预算（按检索顺序累加）。实测 3 条约 363 字符 ≈ 181 token。')
+      .volatile(),
     shortCommandSkip: z.boolean().default(true)
       .description('短指令短路：`继续`/`提交`/`ok` 这类不携带信息量的消息只注入 pinned 常驻段，跳过检索。'
         + '2026-11-15 巡检实测：这类 query 的 top1 恒在 0.695~0.743（< midBandFloor 0.76）→ 必然低置信，'
         + '仍会完整跑 embed + ES 检索（实测一名成员 3 天 537/703 次）。'
-        + '用白名单判定，不会误杀「北单接口」这类短但有信息量的查询。设为 false 回到旧行为。'),
+        + '用白名单判定，不会误杀「北单接口」这类短但有信息量的查询。设为 false 回到旧行为。')
+      .volatile(),
     sectionOrder: z.number().step(1).default(3203)
       .description('注入段落在 system prompt 里的排序值；默认排在我们的工具说明（3200）与引用约定（3202）之后。'),
     turnOnce: z.boolean().default(false)
@@ -789,7 +853,8 @@ export const Config: z<ConfigType> = z.object({
         + '同一轮内不变 → 同一段文本被反复塞进 prompt（11-17~18 实测：88.7% 的注入字符是这种复用，'
         + '单 query 最多 65 次、间隔中位 3 秒）。打开后只在每轮首个 step 注入，后续 step 记 `skipped_same_turn`。'
         + '默认 false：assemble 每 step 重建 prompt，跳过等于后续 step 看不到这段记忆——'
-        + '省上下文换可见性，先灰度观察再决定。'),
+        + '省上下文换可见性，先灰度观察再决定。')
+      .volatile(),
     cacheTtlMs: z.number().step(1_000).min(0).default(600_000)
       .description('同一 query 的检索结果复用窗口（毫秒）。一个 turn 有多个 model step，'
         + '每步都重新组装 prompt；不复用会把同一个查询打 N 次，在共享 Ollama 上是浪费。'
@@ -798,7 +863,8 @@ export const Config: z<ConfigType> = z.object({
     minScore: z.number().min(0).max(1).default(0.76)
       .description('注入的绝对分数门槛：top1 的向量相似度低于它就不注入。'
         + '默认 0.76 —— 2026-11-05 实测（团队库 326 条）：闲聊 query 的 top1_knn 在 0.7227~0.7430，'
-        + '真相关在 0.7920~0.8314，而两者的 note 全是 ok（置信判定只看候选区分度，不看绝对相关）。'),
+        + '真相关在 0.7920~0.8314，而两者的 note 全是 ok（置信判定只看候选区分度，不看绝对相关）。')
+      .volatile(),
     logPath: z.string().default('')
       .description('每次注入尝试的 JSONL 落盘路径；留空 = $DSH_HOME/memory-es/recall-inject.jsonl。'
         + '插件 logger 不进 docker logs，这里是唯一能在命令行验收的通道。'),
@@ -817,9 +883,11 @@ export const Config: z<ConfigType> = z.object({
         .description('消息到达时提前 embed 一次。不改变检索结果（同文本向量相同），失败静默；只在 recallInject.enabled 时生效。'
           + '**默认关（2026-11-06 改）**：163 次 assemble 实测命中率只有 1.8%——'
           + 'assemble 紧跟消息到达，预热没有提前量；而且共享 in-flight 时 assemble 会继承预热的 '
-          + 'timeoutMs，绕过注入自己的 500ms 硬超时。等「消息到达 → assemble」有了稳定间隔再开。'),
+          + 'timeoutMs，绕过注入自己的 500ms 硬超时。等「消息到达 → assemble」有了稳定间隔再开。')
+        .volatile(),
       timeoutMs: z.number().step(1).min(50).max(5_000).default(2_000)
-        .description('预热的硬超时（毫秒）。超时就放弃，assemble 时照常实时算——预热绝不能占住 Ollama 队列。'),
+        .description('预热的硬超时（毫秒）。超时就放弃，assemble 时照常实时算——预热绝不能占住 Ollama 队列。')
+        .volatile(),
       cacheTtlMs: z.number().step(1_000).min(0).default(30_000)
         .description('预热向量的缓存窗口（毫秒）。默认 30s，与 cacheTtlMs 同量级：覆盖「一条消息 → 一次 assemble」，又不会长期持有旧模型的向量。'),
       maxEntries: z.number().step(1).min(1).max(1_024).default(64)
@@ -828,11 +896,13 @@ export const Config: z<ConfigType> = z.object({
     pinnedEnabled: z.boolean().default(true)
       .description('阶段 32：把 pinned=true 且 active 的记忆每轮注入（与当前问题无关也会出现）。'
         + '**2026-11-09 起默认开**（用户决定）：32 已在本机对照过，33 把成员规则下沉进 ES 后，'
-        + '默认关等于下沉的规则一条都不会注入。要关就显式配 false。'),
+        + '默认关等于下沉的规则一条都不会注入。要关就显式配 false。')
+      .volatile(),
     pinnedMaxChars: z.number().step(1).min(0).default(800)
       .description('pinned 段的独立字符预算，**不挤占** maxChars（检索段仍用完整预算）。'
         + '默认 800 ≈ 400 token（2026-11-09 从 600 上调：成员下沉的规则条数比预估多，600 会把第 3 条挤掉）；'
-        + '0 = 不注入 pinned（等价于关掉这一段，但保留开关语义）。'),
+        + '0 = 不注入 pinned（等价于关掉这一段，但保留开关语义）。')
+      .volatile(),
     modelBudgets: z.array(z.object({
       model: z.string().min(1),
       // 0 = 该字段未覆盖（schemastery 没有 .optional()，用 0 表示缺省最省事）
@@ -841,7 +911,8 @@ export const Config: z<ConfigType> = z.object({
     })).default([])
       .description('按 reader 模型覆盖注入预算（空表 = 全部模型用 maxItems / maxChars）。'
         + '匹配先精确相等、再按模型 id 前缀取最长命中（`deepseek` 命中 `deepseek-flash`）。'
-        + '依据：注入预算是 reader 模型的函数——弱模型给多了反而更差，但哪个模型算弱必须显式配。'),
+        + '依据：注入预算是 reader 模型的函数——弱模型给多了反而更差，但哪个模型算弱必须显式配。')
+      .volatile(),
   }),
   /*
    * 自更新（2026-11-11）。
@@ -933,18 +1004,40 @@ export function validateConfig(config: ConfigType): string[] {
   if (!config.identity.userId || config.identity.userId.trim() === '') {
     problems.push('identity.userId 是必填项（本次部署代表哪个用户）')
   }
+  // 阶段 53.2：凭据引用名必须是合法的 POSIX 环境变量名（顺序同 @deepseek-ai/dsh-credentials）
+  const credentialRefFields: Array<[string, string | undefined]> = [
+    ['identity.usernameRef', config.identity.usernameRef],
+    ['identity.passwordRef', config.identity.passwordRef],
+    ['identity.readUsernameRef', config.identity.readUsernameRef],
+    ['identity.readPasswordRef', config.identity.readPasswordRef],
+    ['identity.writerUsernameRef', config.identity.writerUsernameRef],
+    ['identity.writerPasswordRef', config.identity.writerPasswordRef],
+    ['identity.consolidatorUsernameRef', config.identity.consolidatorUsernameRef],
+    ['identity.consolidatorPasswordRef', config.identity.consolidatorPasswordRef],
+  ]
+  for (const [label, ref] of credentialRefFields) {
+    if (typeof ref === 'string' && ref.trim() !== '' && !isValidCredentialRef(ref.trim())) {
+      problems.push(`${label} 不是合法的凭据引用名（只允许字母、数字、下划线，且不能以数字开头）`)
+    }
+  }
   // 两种身份模式：单账号（推荐，一人一个 ES 账号）或旧的三账号。
-  const single = config.identity.username !== '' && config.identity.password !== ''
+  const hasIdentity = (plain: string | undefined, ref: string | undefined): boolean =>
+    (plain ?? '') !== '' || (ref ?? '').trim() !== ''
+  const single =
+    hasIdentity(config.identity.username, config.identity.usernameRef)
+    && hasIdentity(config.identity.password, config.identity.passwordRef)
   if (!single) {
-    if (config.identity.readPassword === '') {
+    if (!hasIdentity(config.identity.readPassword, config.identity.readPasswordRef)) {
       problems.push(
-        'identity.readPassword 未配置；或改用单账号模式（identity.username + identity.password）',
+        'identity.readPassword/readPasswordRef 未配置；或改用单账号模式（identity.username/password 或对应 Ref）',
       )
     }
-    if (config.identity.writerPassword === '') {
-      problems.push('identity.writerPassword 未配置（同上）')
+    if (!hasIdentity(config.identity.writerPassword, config.identity.writerPasswordRef)) {
+      problems.push('identity.writerPassword/writerPasswordRef 未配置（同上）')
     }
-    if (config.identity.readUsername === config.identity.writerUsername) {
+    const readName = (config.identity.readUsernameRef || config.identity.readUsername || '').trim()
+    const writeName = (config.identity.writerUsernameRef || config.identity.writerUsername || '').trim()
+    if (readName !== '' && readName === writeName) {
       problems.push('读/写身份不能是同一个用户（D2：读者只读、writer 唯一写入口）')
     }
   } else if (config.identity.teamWrite && config.identity.userId === '') {
@@ -955,7 +1048,7 @@ export function validateConfig(config: ConfigType): string[] {
   }
   // 阶段 12：非法值不静默回落——那会让「配了 summary 却一直给全文」变成看不见的问题。
   // 但「没配」（undefined）是合法的：schema 会填默认值，手写配置对象则可能没有这个键。
-  const defaultDetail = config.retrieval?.defaultDetail ?? 'full'
+  const defaultDetail = configValue(config.retrieval?.defaultDetail) ?? 'full'
   if (defaultDetail !== 'full' && defaultDetail !== 'summary') {
     problems.push(`retrieval.defaultDetail 只能是 full 或 summary（当前「${String(defaultDetail)}」）`)
   }

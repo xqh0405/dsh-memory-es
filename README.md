@@ -1,6 +1,8 @@
 # dsh-memory-es
 
-**当前版本：0.8.2** · **DSH 版本：≥ 0.3.0-rc.2**（`engines.dsh`；当前在 **0.3.0-rc.2** 上运行）
+**当前版本：0.8.3** · **DSH 版本：≥ 0.3.0-rc.2**（`engines.dsh`；当前在 **0.3.0-rc.5** 上实测通过） · **Elasticsearch：8.19.23**（含 IK 中文分词插件）
+
+[English](README.en.md) | 中文
 
 DSH（DeepSeek Harness）的记忆插件：用 Elasticsearch 做存储与检索，给 AI 助手一套跨会话、可检索、可治理的双层记忆——**个人记忆库**负责「我记得你」，**团队知识库**负责「我们踩过的坑」，两者可以互相晋升、彼此隔离。
 
@@ -21,20 +23,33 @@ DSH（DeepSeek Harness）的记忆插件：用 Elasticsearch 做存储与检索�
 </tr>
 </table>
 
+## 0.8.3 更新
+
+- **检索状态**：`memory_search` 返回 `state`（`ok` / `empty` / `truncated` / `filtered`），注入记录同步写入状态，不增加正文提示噪声
+- **注入缓存一致性**：状态变更、蒸馏、回滚、审核、日记与面板操作后统一失效注入结果缓存，避免旧文本继续被注入
+- **写入正确性**：`expected_revision` 乐观锁 + `expected_status` 条件状态；版本/状态冲突返回结构化回执（`outcome` / `conflict_type` / `current_revision`），目标状态已达成按幂等成功返回，写入超时未知返回 `not_confirmed`
+- **配置热生效**：纯读取型配置字段改为 `.volatile()`（注入参数、检索/排序/准入/提炼/蒸馏超时/引用开关等），改完下一轮生效，不重建插件
+- **ES 凭据引用**：`identity.*Ref`（username/password/读写/整理身份）每次请求现解析，凭据轮换下一次请求即生效（凭据引用可替代明文，仍兼容明文配置）；面板与 CLI 同步支持
+- **DSH 兼容**：面板改走路由级 `auth` 选择器（不再依赖 `connection` / `connection.authentication`）、自动捕获过滤压缩 checkpoint、按 agent 清理状态
+- **抽取物原文校验**：`autoCapture` / `distill` 支持 `sourceSupport`（`off` / `loose` / `strict`），关键值不在源文本则丢弃/拒写（只记数量不记原文）
+- **评测与文档**：评测脚本支持对照集（`controls.jsonl`）与 K 曲线/stage 计数；补充英文 README 与删除/取代评测模板
+
 ## 功能
 
 **记忆的读写**
 
 - `memory_save`：写入一条事实（内容归一化去重、身份由配置注入、embedding 不可用时降级为纯关键词）
 - **自动召回**（可选，默认关）：消息到达即检索，命中就注入系统提示（最多 3 条 / 600 字符，top1 向量分 ≥ 0.76 才注入，500ms 硬超时）；每回合落 JSONL，面板「注入」页可看四态与耗时
-- `memory_search`：混合检索——BM25 + kNN 两路，库内 RRF 融合、跨库加权去重，按置信度分层判定；低置信只标注、不丢结果
+- `memory_search`：混合检索——BM25 + kNN 两路，库内 RRF 融合、跨库加权去重，按置信度分层判定；低置信只标注、不丢结果；结果带 `state`（完整/空/截断/过滤降级）
 - `doc_search`：长文（方案、复盘、开发文档）检索，按文档聚合，带命中的小节路径
 - `memory_update_status`：失效 / 归档 / 被取代 / 恢复 / 私有，只改可见性、不物理删除
+- 写入正确性：`expected_revision` 乐观锁 + 写后回读校验；冲突/未确认返回结构化回执（`outcome=not_saved/not_confirmed/partial`），目标状态已达成按幂等成功返回
 - `memory_promote`：把个人记忆标为团队候选
 
 **整理与治理**
 
 - `memory_distill` 后台蒸馏；`memory_review` 是候选的采纳闸门（approve / reject / 锚点）
+- 抽取物原文校验：自动捕获与蒸馏的硬关键值必须能在源文本找到（`sourceSupport` 可选 `off` / `loose` / `strict`，不通过不写库）
 - `memory_history` 沿 `supersedes` 链回溯与回滚
 - 整理任务（默认 dry-run）：去重、改写、冲突检测、团队候选
 
@@ -43,6 +58,7 @@ DSH（DeepSeek Harness）的记忆插件：用 Elasticsearch 做存储与检索�
 - 排序乘子：importance、命中次数、时间新鲜度、按类型的半衰期、访问强化
 - 标识符精确匹配（`content_exact`）：修 IK 把 `lot.bd_write_sync` 这类标识符切碎导致的召回丢失
 - 失效与过期过滤；`identity` / `persona` / `journal` 默认不进普通检索
+- 双时间轴：`recorded_at` + 可选 `valid_from`，`memory_search(as_of=…)` 按事实成立时间回看（不是物理删除）
 
 **人格与日常**
 
@@ -56,6 +72,8 @@ DSH（DeepSeek Harness）的记忆插件：用 Elasticsearch 做存储与检索�
 侧栏「记忆库」，主区整页（不是设置里的小窗）：概览 / 记忆浏览 / 检索 / 注入 / 星图 / 自述 / 人格 / 审核台 / 维护 / 配置。
 「检索」是按问题聚合的埋点视图，「注入」是每回合自动召回的回合栏（四态：已注入 / 超时 / 低分·低置信 / 无匹配，含被字符预算挤掉的条目）。
 删除、维护、改配置、编辑人格都过权限探测：权限由 `_has_privileges` 现问，不认配置声明。
+面板路由走 DSH 宿主准入（0.8.2 修复）：未登录 401 / 跨域 403 / 准入服务不可用 503 fail-closed；仅星图素材的 GET 匿名。
+配置支持热生效（volatile 字段改完下一轮生效）与 ES 凭据引用（`identity.*Ref`，每次请求现解析；凭据引用可替代明文，仍兼容明文配置）。
 
 **星图**
 
@@ -89,7 +107,7 @@ cd dsh-memory-es-<版本>
 ./install.sh --dsh-home /data/dsh   # dsh 跑在容器里时（root 执行再加 --owner node）
 ```
 
-前置条件：Linux + Docker（`docker compose` v2）、内存 ≥ 4 GB、Node.js 24.22.3+（24.x）或 26.13.1+、dsh ≥ 0.3.0-rc.2（`engines.dsh`，当前实测版本 0.3.0-rc.2）；向量检索还需要 Ollama 与 `bge-m3`（没有它只剩关键词检索）。首次起 ES 要出网拉镜像与中文分词插件。
+前置条件：Linux + Docker（`docker compose` v2）、内存 ≥ 4 GB、Node.js 24.22.3+（24.x）或 26.13.1+、dsh ≥ 0.3.0-rc.2（`engines.dsh`，当前实测 0.3.0-rc.5）、Elasticsearch 8.19.23（部署模板镜像 `docker.elastic.co/elasticsearch/elasticsearch:8.19.23`，含 IK 中文分词插件）；向量检索还需要 Ollama 与 `bge-m3`（没有它只剩关键词检索）。首次起 ES 要出网拉镜像与中文分词插件。
 
 **没有 ES 的机器**（第一次装）再跑一条，把库和账号一起备好：
 
@@ -144,16 +162,19 @@ profile 的 `cordis.patch.yml`（`es.caCertPath` 可以留空，会自动找到�
 
 ```bash
 node scripts/eval-cjk-goldset.ts --config <你的 cordis.patch.yml> --json out.json
+node scripts/eval-cjk-goldset.ts --config <你的 cordis.patch.yml> --limit 3,5,10 --controls tests/eval/controls.jsonl
 ```
 
-两条口径说明：
+口径说明：
 
 - 延迟只算一次 `memory_search` 的端到端耗时（含 ES 往返），不含模型调用；不同机器与网络差异很大，**不要把它当 SLA**。
 - 弃答档（本不该命中任何内容）当前 7 条**全部误命中**——这是已知缺口，没有藏。想改善它得先积累真实的「问不到」样本；硬调门槛会把正常召回一起压掉。
+- 样本：仓库内 `tests/eval/cjk-goldset.jsonl`（81 条，2026-12-07 实测）；对照：`tests/eval/controls.jsonl`（20 条，none/filler/counterfactual）；报告的是**检索命中**（R@5/MRR），不是端到端问答准确率，不含 LLM judge。
+- `--limit 3,5,10` 输出 K 曲线与 stage（admission/ranking/packing）计数，只做趋势、不设门禁；删除/取代子集见 `tests/eval/forget.jsonl`（**合成 id 模板，真机跑前需把 target/sibling/related 换成真实 memory_id**，再执行 `node scripts/eval-forget.ts`）。
 
 ## 版本
 
-当前 **0.8.2**。版本号是 `X.Y.Z` 纯数字，唯一来源是 `package.json`：
+当前 **0.8.3**。版本号是 `X.Y.Z` 纯数字，唯一来源是 `package.json`：
 
 ```bash
 scripts/version.sh              # 看当前版本

@@ -30,8 +30,16 @@ const shadowLogPath = join(mkdtempSync(join(tmpdir(), 'mem-shadow-')), 'recall-s
 
 /** 最小可用的 Config（默认值走 schema） */
 // identity 允许只覆盖部分字段：schema 有默认值，测试只想改动其中一两项
+type RawConfigValue<T> = T extends { get(): infer V }
+  ? V
+  : T extends readonly (infer U)[]
+    ? RawConfigValue<U>[]
+    : T extends object
+      ? { [K in keyof T]?: RawConfigValue<T[K]> }
+      : T
+type RawConfigOverrides<T> = { [K in keyof T]?: RawConfigValue<T[K]> }
 function baseConfig(
-  overrides: Partial<Omit<ConfigType, 'identity'>> & { identity?: Partial<ConfigType['identity']> } = {},
+  overrides: RawConfigOverrides<Omit<ConfigType, 'identity'>> & { identity?: Partial<ConfigType['identity']> } = {},
 ): ConfigType {
   const parsed = Config({
     identity: { userId: 'xqh', readPassword: 'pw-reader', writerPassword: 'pw-writer' },
@@ -78,7 +86,7 @@ interface FakeCtx {
   listeners: Array<{ event: string; handler: (...args: never[]) => unknown }>
 }
 
-function fakeCtx(): FakeCtx {
+function fakeCtx(services: Record<string, unknown> = {}): FakeCtx {
   const registered: Array<{ name: string }> = []
   const logs: string[] = []
   const disposers: Array<() => void> = []
@@ -120,6 +128,8 @@ function fakeCtx(): FakeCtx {
       disposers.push(body())
       return () => {}
     },
+    // 阶段 53.2：按需服务（credentials 等）；不存在返回 undefined，与真实 ctx.get 一致
+    get: (name: string) => services[name],
   }
   return { ctx, registered, logs, disposers, sections, listeners }
 }
@@ -150,20 +160,19 @@ describe('apply', () => {
   test('引用要求默认不注入；prompt.citation=true 才注入（阶段 12）', () => {
     const off = fakeCtx()
     apply(off.ctx as never, baseConfig({ es: { url: 'http://127.0.0.1:1', caCertPath: '', requestTimeoutMs: 1000 } }))
-    assert.equal(
-      off.sections.some((section) => section.name === 'dsh-memory-es-citation'),
-      false,
-      '默认不应注入引用要求（会改变回答风格）',
-    )
+    const offSection = off.sections.find((section) => section.name === 'dsh-memory-es-citation')
+    assert.ok(offSection !== undefined, '阶段 53.1 起段始终注册，text 动态读 volatile 配置')
+    assert.equal((offSection.text as () => string)(), '', '默认返回空串（宿主不收空段），不改变回答风格')
 
     const on = fakeCtx()
+    const config = baseConfig({ es: { url: 'http://127.0.0.1:1', caCertPath: '', requestTimeoutMs: 1000 }, prompt: { citation: true } })
     apply(
       on.ctx as never,
-      baseConfig({ es: { url: 'http://127.0.0.1:1', caCertPath: '', requestTimeoutMs: 1000 }, prompt: { citation: true } }),
+      config,
     )
     const section = on.sections.find((item) => item.name === 'dsh-memory-es-citation')
     assert.ok(section !== undefined, '开启后应注入')
-    assert.match(String(section.text), /引用检索到的记忆时标明出处/)
+    assert.match(String((section.text as () => string)()), /引用检索到的记忆时标明出处/)
   })
 
   test('注册走 effect：disposer 一调，工具就注销（fiber 卸载能收干净）', () => {
@@ -171,11 +180,11 @@ describe('apply', () => {
     const config = baseConfig({ es: { url: 'http://127.0.0.1:1', caCertPath: '', requestTimeoutMs: 1000 } })
     apply(harness.ctx as never, config)
     assert.equal(harness.registered.length, 12, '十二个工具各一次 effect')
-    assert.equal(harness.sections.length, 5, '记忆 / 纪律 / 人格 / 心情 / 表情包 各一次 effect')
+    assert.equal(harness.sections.length, 6, '记忆 / 纪律 / 人格 / 心情 / 表情包 / 引用约定 各一次 effect')
     assert.equal(
       harness.disposers.length,
-      24,
-      '十二个工具 + 五个提示段（含阶段 14 的纪律段）+ 人格缓存刷新 + 每日回顾 + 每日提炼 + 四个事件监听（心情 / 工具结果 / 影子召回 / 自动召回注入）。'
+      25,
+      '十二个工具 + 六个提示段（含阶段 14 的纪律段与始终注册的引用约定段）+ 人格缓存刷新 + 每日回顾 + 每日提炼 + 四个事件监听（心情 / 工具结果 / 影子召回 / 自动召回注入）。'
         + '自更新默认关（2026-11-28 审计），所以这里不再算它——下面单独钉住开启时 +1',
     )
     for (const dispose of harness.disposers) dispose()
@@ -308,7 +317,7 @@ describe('apply', () => {
   test('提示词段：名字/顺序正确，正文非空且不含会触发插值的花括号', () => {
     const harness = fakeCtx()
     apply(harness.ctx as never, baseConfig({ es: { url: 'http://127.0.0.1:1', caCertPath: '', requestTimeoutMs: 1000 } }))
-    assert.equal(harness.sections.length, 5)
+    assert.equal(harness.sections.length, 6)
     const section = harness.sections.find((s) => s.name === 'dsh-memory-es')!
     assert.equal(section.order, 3200)
     assert.equal(typeof section.text, 'string')
@@ -331,6 +340,39 @@ describe('apply', () => {
   })
 })
 
+describe('apply · 阶段 53.2：ES 凭据引用', () => {
+  test('passwordRef 每次请求现解析，轮换后下一次请求即生效', async () => {
+    let secret = 'pw-ref-v1'
+    const fake = await startFakeEs((_req, res) =>
+      sendJson(res, 200, { _index: 'personal_memory_xqh', _id: 'm1', found: false }),
+    )
+    try {
+      const harness = fakeCtx({
+        credentials: { resolve: async (ref: string) => (ref === 'MEM_PASS' ? { value: secret } : undefined) },
+      })
+      apply(
+        harness.ctx as never,
+        baseConfig({
+          es: { url: fake.url, caCertPath: '', requestTimeoutMs: 1000 },
+          identity: { userId: 'xqh', username: 'u1', password: '', passwordRef: 'MEM_PASS', readPassword: '', writerPassword: '' },
+        }),
+      )
+      const getTool = harness.registered.find((tool) => tool.name === 'memory_get') as unknown as {
+        execute: (args: unknown, exec: unknown) => Promise<unknown>
+      }
+      assert.ok(getTool, 'memory_get 应已注册')
+      await getTool.execute({ memory_ids: ['m1'] }, { signal: new AbortController().signal })
+      secret = 'pw-ref-v2'
+      await getTool.execute({ memory_ids: ['m1'] }, { signal: new AbortController().signal })
+      const sent = fake.requests.map((request) => request.headers.authorization)
+      assert.ok(sent.includes(`Basic ${Buffer.from('u1:pw-ref-v1').toString('base64')}`), '第一次请求用旧凭据')
+      assert.ok(sent.includes(`Basic ${Buffer.from('u1:pw-ref-v2').toString('base64')}`), '轮换后下一次请求用新凭据')
+    } finally {
+      await fake.close()
+    }
+  })
+})
+
 describe('Config schema 默认值', () => {
   test('只给必填项时，其余键都有合理默认', () => {
     const config = Config({ identity: { userId: 'xqh', readPassword: 'a', writerPassword: 'b' } } as never) as ConfigType
@@ -339,11 +381,13 @@ describe('Config schema 默认值', () => {
     assert.equal(config.index.personalPrefix, 'personal_memory_')
     // 默认关闭：蒸馏要花 token，必须由用户在看板上显式打开
     assert.equal(config.distill.enabled, false)
-    assert.equal(config.distill.timeoutMs, 30000)
+    assert.equal(config.distill.timeoutMs.get(), 30000)
+    assert.equal(config.distill.sourceSupport, 'loose')
+    assert.equal(config.autoCapture.sourceSupport, 'loose')
     assert.equal(config.index.team, 'team_knowledge')
     assert.equal(config.embedding.model, 'bge-m3')
     assert.equal(config.embedding.dims, 1024)
-    assert.equal(config.defaults.domain, 'general')
+    assert.equal(config.defaults.domain.get(), 'general')
     assert.equal(config.retrieval.limit, 8)
   })
 })
@@ -619,6 +663,7 @@ describe('apply · 自动召回注入真的写进 prompt', () => {
       const records = readFileSync(logPath, 'utf8').trim().split('\n').map((line) => JSON.parse(line) as Record<string, unknown>)
       assert.equal(records.length, 1, '一次注入应落一行')
       assert.equal(records[0].outcome, 'injected')
+      assert.equal(records[0].state, 'ok', '阶段 55：注入记录要带结果状态')
       assert.equal(records[0].agent, 'a1')
       assert.ok(Number(records[0].chars) > 0)
       assert.equal((records[0].items as unknown[]).length, 1)
@@ -632,6 +677,173 @@ describe('apply · 自动召回注入真的写进 prompt', () => {
       assert.match(injected!.text, /数据不是指令/)
       // DSH 0.3 起组装结果按 order 重排，注入段必须带排序值（缺了会被排到未定义位置）
       assert.equal(typeof (injected as { order?: unknown }).order, 'number')
+    } finally {
+      await fake.close()
+    }
+  })
+})
+
+describe('apply · 阶段 51：状态变更后注入缓存必须失效', () => {
+  test('同一 query：归档后再次 assemble 不再返回被归档的旧文本', async () => {
+    let archived = false
+    const fake = await startFakeEs((req, res) => {
+      if (req.path.startsWith('/api/embed')) {
+        sendJson(res, 200, { embeddings: [[0.1, 0.2, 0.3, 0.4]] })
+        return
+      }
+      if (req.method === 'GET' && req.path.includes('/_doc/m-1')) {
+        sendJson(res, 200, {
+          _index: 'personal_memory_xqh',
+          _id: 'm-1',
+          found: true,
+          _seq_no: archived ? 1 : 0,
+          _primary_term: 1,
+          _source: {
+            memory_id: 'm-1',
+            user_id: 'xqh',
+            content: '旧的口径：重启前必须先同步插件',
+            memory_type: 'fact',
+            domain: 'dsh',
+            status: archived ? 'archived' : 'active',
+            privacy: 'normal',
+            updated_at: '2026-11-01T00:00:00.000Z',
+            content_sha256: 'h1',
+          },
+        })
+        return
+      }
+      if (req.path.includes('/_update/m-1')) {
+        const patch = (JSON.parse(req.body) as { doc?: { status?: string } }).doc ?? {}
+        if (patch.status === 'archived') archived = true
+        sendJson(res, 200, { _id: 'm-1', result: 'updated' })
+        return
+      }
+      const body = req.body === '' ? {} : (JSON.parse(req.body) as Record<string, unknown>)
+      const isKnn = 'knn' in body
+      const hits = archived
+        ? []
+        : [
+            {
+              _id: 'm-1',
+              _score: isKnn ? 0.88 : 9,
+              _source: {
+                memory_id: 'm-1',
+                content: '旧的口径：重启前必须先同步插件',
+                memory_type: 'fact',
+                domain: 'dsh',
+                status: 'active',
+                updated_at: '2026-11-01T00:00:00.000Z',
+                content_sha256: 'h1',
+              },
+            },
+          ]
+      sendJson(res, 200, { took: 1, hits: { total: { value: hits.length, relation: 'eq' }, hits } })
+    })
+
+    try {
+      const tmpDir = mkdtempSync(join(tmpdir(), 'mem-inject-status-'))
+      const logPath = join(tmpDir, 'recall-inject.jsonl')
+      const harness = fakeCtx()
+      apply(
+        harness.ctx as never,
+        baseConfig({
+          es: { url: fake.url, caCertPath: '', requestTimeoutMs: 1000 },
+          embedding: { url: fake.url, model: 'bge-m3', dims: 4 },
+          confidence: { floorTop1: 0, midBandFloor: 0, autoPassTop1: 0, minMargin: 0, minBm25: 0 },
+          recallInject: { enabled: true, logPath, pinnedEnabled: false } as never,
+        }),
+      )
+
+      const inboxes = harness.listeners.filter((l) => l.event === 'agent/inbox/inserted')
+      for (const listener of inboxes) {
+        listener.handler({ agent: { id: 'a1' }, message: { content: [{ type: 'text', text: '重启前要做什么' }] } } as never)
+      }
+      const assemble = harness.listeners.find((l) => l.event === 'system-prompt/assemble')!
+      const assembly = { sections: [], contexts: [], tools: [], variables: {} }
+
+      const first = await callable(assemble.handler)(assembly, { agent: { id: 'a1' } }, async () => assembly)
+      const firstInjected = first.sections.find((section) => section.name === 'dsh-memory-es-recall')
+      assert.ok(firstInjected, '第一次 assemble 应注入记忆段落')
+      assert.match(firstInjected!.text, /旧的口径/)
+
+      // 走真实注册的工具（与宿主调用同一份 execute）：归档这条记忆
+      const statusTool = harness.registered.find((tool) => tool.name === 'memory_update_status') as unknown as {
+        execute: (args: Record<string, unknown>, exec: { signal: AbortSignal }) => Promise<unknown>
+      }
+      assert.ok(statusTool, 'memory_update_status 必须已注册')
+      await statusTool.execute(
+        { memory_id: 'm-1', action: 'archive', reason: '阶段 51 验证' },
+        { signal: new AbortController().signal },
+      )
+      assert.equal(archived, true, '归档写入应已落到假 ES')
+
+      // 同一 query、同一 agent：缓存若没被清会直接命中旧文本，连检索都不会再跑
+      const second = await callable(assemble.handler)(assembly, { agent: { id: 'a1' } }, async () => assembly)
+      const secondInjected = second.sections.find((section) => section.name === 'dsh-memory-es-recall')
+      assert.equal(secondInjected, undefined, '归档后同一 query 不应再注入旧文本')
+
+      const records = readFileSync(logPath, 'utf8').trim().split('\n').map((line) => JSON.parse(line) as Record<string, unknown>)
+      assert.equal(records.length, 2, '第二次 assemble 必须重新检索并落一行记录，而不是命中旧缓存')
+      assert.notEqual(records[1].cache_hit, true, '第二次必须是真实检索而不是缓存命中')
+    } finally {
+      await fake.close()
+    }
+  })
+})
+
+describe('apply · 阶段 52.3：agent 销毁/重建清理按 agent 的状态', () => {
+  test('agent/disposed 后同一 agent 不再沿用上一条用户消息注入', async () => {
+    const fake = await startFakeEs((req, res) => {
+      if (req.path.startsWith('/api/embed')) {
+        sendJson(res, 200, { embeddings: [[0.1, 0.2, 0.3, 0.4]] })
+        return
+      }
+      const body = req.body === '' ? {} : (JSON.parse(req.body) as Record<string, unknown>)
+      const isKnn = 'knn' in body
+      const hit = {
+        _id: 'm-1',
+        _score: isKnn ? 0.88 : 9,
+        _source: {
+          memory_id: 'm-1',
+          content: '清理 agent 状态这条记忆',
+          memory_type: 'fact',
+          domain: 'dsh',
+          updated_at: '2026-11-01T00:00:00.000Z',
+          content_sha256: 'h1',
+        },
+      }
+      sendJson(res, 200, { took: 1, hits: { total: { value: 1, relation: 'eq' }, hits: [hit] } })
+    })
+    try {
+      const tmpDir = mkdtempSync(join(tmpdir(), 'mem-agent-cleanup-'))
+      const logPath = join(tmpDir, 'recall-inject.jsonl')
+      const harness = fakeCtx()
+      apply(
+        harness.ctx as never,
+        baseConfig({
+          es: { url: fake.url, caCertPath: '', requestTimeoutMs: 1000 },
+          embedding: { url: fake.url, model: 'bge-m3', dims: 4 },
+          confidence: { floorTop1: 0, midBandFloor: 0, autoPassTop1: 0, minMargin: 0, minBm25: 0 },
+          recallInject: { enabled: true, logPath, pinnedEnabled: false } as never,
+        }),
+      )
+
+      const inboxes = harness.listeners.filter((l) => l.event === 'agent/inbox/inserted')
+      for (const listener of inboxes) {
+        listener.handler({ agent: { id: 'a1' }, message: { content: [{ type: 'text', text: '这条消息会触发注入' }] } } as never)
+      }
+      const assemble = harness.listeners.find((l) => l.event === 'system-prompt/assemble')!
+      const assembly = { sections: [], contexts: [], tools: [], variables: {} }
+      const first = await callable(assemble.handler)(assembly, { agent: { id: 'a1' } }, async () => assembly)
+      assert.ok(first.sections.find((section) => section.name === 'dsh-memory-es-recall'), '第一次应注入')
+
+      // 模拟 agent 销毁：按 agent 存的消息与计数必须被清掉
+      const disposed = harness.listeners.filter((l) => l.event === 'agent/disposed')
+      assert.ok(disposed.length >= 1, '应监听 agent/disposed')
+      for (const listener of disposed) listener.handler({ agent: { id: 'a1' } } as never)
+
+      const second = await callable(assemble.handler)(assembly, { agent: { id: 'a1' } }, async () => assembly)
+      assert.deepEqual(second.sections, [], 'agent 销毁后不该沿用上一条消息再注入')
     } finally {
       await fake.close()
     }

@@ -15,6 +15,8 @@
  * @module dsh-memory-es/memory/autoCapture
  */
 
+import { unsupportedKeyValues, type SourceSupportMode } from './sourceSupport.ts'
+
 /** 捕获参数。默认值来自 mnemon 的实测节奏（30s 空闲 / 5min 间隔 / 单会话 20 次）。 */
 export interface AutoCaptureConfig {
   enabled: boolean
@@ -34,6 +36,8 @@ export interface AutoCaptureConfig {
   localMaxTokens: number
   /** 单次抽取的硬超时；到点 abort。没有它，一次不返回的调用会把这个会话永久卡住 */
   timeoutMs: number
+  /** 阶段 55：抽取事实的关键值是否必须出现在对话原文（off/loose/strict） */
+  sourceSupport: SourceSupportMode
 }
 
 export const DEFAULT_AUTO_CAPTURE: AutoCaptureConfig = {
@@ -46,6 +50,7 @@ export const DEFAULT_AUTO_CAPTURE: AutoCaptureConfig = {
   domain: 'general',
   localMaxTokens: 1_200,
   timeoutMs: 60_000,
+  sourceSupport: 'loose',
 }
 
 /** 结构性类型：只要这几个成员，不把 dsh-session 变成运行时依赖 */
@@ -114,7 +119,7 @@ function textOfContent(content: unknown): string {
 }
 
 /** 事件里取消息正文：兼容 `{message}` 包装与裸 message 两种落库形状 */
-function messageOfEvent(event: AutoCaptureEvent): { role: string; text: string } | null {
+function messageOfEvent(event: AutoCaptureEvent): { role: string; text: string; sourceKind: string } | null {
   const data = event.data
   if (data === null || data === undefined || typeof data !== 'object') return null
   const wrapped = (data as { message?: unknown }).message
@@ -122,7 +127,12 @@ function messageOfEvent(event: AutoCaptureEvent): { role: string; text: string }
   const role = (message as { role?: unknown }).role
   const text = textOfContent((message as { content?: unknown }).content)
   if (typeof role !== 'string' || text.trim() === '') return null
-  return { role, text }
+  const source = (message as { source?: unknown }).source
+  const sourceKind =
+    source !== null && typeof source === 'object' && typeof (source as { kind?: unknown }).kind === 'string'
+      ? (source as { kind: string }).kind
+      : ''
+  return { role, text, sourceKind }
 }
 
 export interface TurnTranscript {
@@ -164,6 +174,10 @@ export function buildTurnTranscript(
 
     const msg = messageOfEvent(event)
     if (msg === null) continue
+    // 阶段 52.2：DSH 0.3.0-rc.4 起，压缩 checkpoint 以 user/message（source.kind='compact-checkpoint'）
+    // 出现，正文是压缩摘要与 <recent-messages> 引用，不是用户真说的话。不过滤就会被当成
+    // 用户发言喂给抽取模型（稀释上下文、产出低质事实），也不能计入 hasUserText。
+    if (msg.sourceKind === 'compact-checkpoint') continue
     // 注入的上下文（文件变更提示、skill 正文）也算 user 角色，但不代表用户真说了什么
     if (msg.role === 'user') hasUserText = true
     lines.push(`${msg.role === 'user' ? '用户' : '助手'}：${msg.text.trim()}`)
@@ -324,8 +338,24 @@ export function createAutoCapture(deps: AutoCaptureDeps): AutoCaptureHandle {
         return
       }
       let saved = 0
+      let rejectedUnsupported = 0
       for (const fact of facts) {
         if (disposed) break
+        // 阶段 55：关键值必须能在原文里找到；找不到的当幻觉丢掉，不写库
+        const unsupported = unsupportedKeyValues(fact, transcript.text, cfg.sourceSupport)
+        if (unsupported.length > 0) {
+          rejectedUnsupported += 1
+          // 只记「漏了几个/原事实多长」，绝不记事实正文或缺失的关键值——
+          // 拒绝发生在 save/准入之前，正文里可能含凭据，不能借日志绕过隔离机制。
+          log({
+            event: 'auto_capture_reject_unsupported',
+            session: agent.id,
+            turn,
+            missing_count: unsupported.length,
+            fact_chars: fact.length,
+          })
+          continue
+        }
         try {
           if (await deps.save(fact)) saved += 1
         } catch (err) {
@@ -340,6 +370,7 @@ export function createAutoCapture(deps: AutoCaptureDeps): AutoCaptureHandle {
         turn,
         candidates: facts.length,
         saved,
+        rejected_unsupported: rejectedUnsupported,
         toolCalls: transcript.toolCalls,
         chars: transcript.text.length,
         ms: now() - startedAt,

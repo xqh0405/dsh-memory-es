@@ -73,11 +73,17 @@ const DEFAULTS = {
     // 单账号模式（推荐）
     username: '',
     password: '',
+    usernameRef: '',
+    passwordRef: '',
     teamWrite: false,
     readUsername: '',
     readPassword: '',
+    readUsernameRef: '',
+    readPasswordRef: '',
     consolidatorUsername: 'mem-consolidator',
     consolidatorPassword: '',
+    consolidatorUsernameRef: '',
+    consolidatorPasswordRef: '',
   },
   embedding: { url: 'http://127.0.0.1:11434', model: 'bge-m3', dims: 1024 },
   defaults: { domain: 'general' },
@@ -159,24 +165,66 @@ function findEntryRow(ctx) {
   }
 }
 
-/**
- * 读身份的选择：单账号优先，缺了才回落到旧的 reader（readUsername/readPassword）。
- *
- * ⚠️ 只允许这一处实现。2026-10-31 的 bug 就是「面板用单账号、探活却读 readUsername」：
- * 单账号部署下 readUsername 为空 → 探活 401 → 改 ES 地址被自己拦住，还报「连不上 ES」。
- */
-function readCredentialOf(identity) {
-  if (identity?.username && identity?.password) {
-    return { username: identity.username, password: identity.password }
+/** 与 @deepseek-ai/dsh-credentials 的 REF_PATTERN 及 src/credentials.ts 一致 */
+const CREDENTIAL_REF_PATTERN = /^[A-Za-z_][A-Za-z0-9_]*$/
+
+function credentialsServiceOf(ctx) {
+  try {
+    const service = typeof ctx?.get === 'function' ? ctx.get('credentials') : undefined
+    return service !== null && typeof service === 'object' && typeof service.resolve === 'function' ? service : null
+  } catch {
+    return null
   }
-  if (identity?.readUsername && identity?.readPassword) {
-    return { username: identity.readUsername, password: identity.readPassword }
-  }
-  return null
 }
 
-/** 每次请求现读配置 → 配置改了面板不用重启 */
-function resolveClientConfig(ctx, role = 'reader') {
+/**
+ * 阶段 53.2：解析身份字段。`ref` 非空时优先（经 ctx.credentials / 环境变量，每次请求现解析），
+ * 否则回落明文；解析为空明确报错，不静默匿名。错误文案只提引用名，绝不带值。
+ */
+async function resolveIdentityField(ctx, plain, ref, label) {
+  const refName = String(ref ?? '').trim()
+  if (refName === '') return String(plain ?? '')
+  if (!CREDENTIAL_REF_PATTERN.test(refName)) throw new Error(`${label} 不是合法的凭据引用名`)
+  const service = credentialsServiceOf(ctx)
+  let value
+  if (service !== null) {
+    const hit = await service.resolve(refName)
+    value = hit !== undefined && hit !== null && typeof hit.value === 'string' && hit.value !== '' ? hit.value : undefined
+  } else {
+    const env = process.env[refName]
+    value = typeof env === 'string' && env !== '' ? env : undefined
+  }
+  if (value === undefined) throw new Error(`${label} 的凭据引用 ${refName} 未配置或解析为空`)
+  return value
+}
+
+/** 只描述「已配置/来源/掩码」，绝不返回明文（阶段 53.2 凭据体检用） */
+async function describePanelCredential(ctx, plain, ref) {
+  const refName = String(ref ?? '').trim()
+  if (refName !== '') {
+    if (!CREDENTIAL_REF_PATTERN.test(refName)) return { configured: false }
+    const service = credentialsServiceOf(ctx)
+    if (service !== null && typeof service.describe === 'function') {
+      try {
+        const info = await service.describe(refName)
+        return {
+          configured: info?.configured === true,
+          ...(typeof info?.source === 'string' && info.source !== '' ? { source: info.source } : {}),
+          ...(typeof info?.masked === 'string' && info.masked !== '' ? { masked: info.masked } : {}),
+        }
+      } catch {
+        return { configured: false }
+      }
+    }
+    const env = process.env[refName]
+    const configured = typeof env === 'string' && env !== ''
+    return { configured, ...(configured ? { source: 'env' } : {}) }
+  }
+  return { configured: typeof plain === 'string' ? plain.length > 0 : Boolean(plain), ...(plain ? { source: 'config' } : {}) }
+}
+
+/** 每次请求现读配置 → 配置改了面板不用重启；阶段 53.2 起为异步（凭据引用需现解析） */
+async function resolveClientConfig(ctx, role = 'reader') {
   const config = findEntryRow(ctx)
   if (!config.ok) return config
   const value = config.value
@@ -186,83 +234,106 @@ function resolveClientConfig(ctx, role = 'reader') {
   // 在建客户端时就抛错 → 权限探测失败 → 面板接口一律 403。2026-11-06 CI 上就是这样。
   const isTls = String(value.es.url ?? '').startsWith('https:')
   const caCertPath = isTls ? resolveCaCertPath(value.es.caCertPath) : ''
+  const identity = value.identity ?? {}
+  const has = (plain, ref) => Boolean(plain) || String(ref ?? '').trim() !== ''
   // 单账号模式：一个人一个 ES 账号，个人库读写 + 团队库按 teamWrite 授权
-  const single = value.identity.username && value.identity.password ? value.identity : null
+  const singleMode = has(identity.username, identity.usernameRef) && has(identity.password, identity.passwordRef)
+  const singleAuth = async () => ({
+    username: await resolveIdentityField(ctx, identity.username, identity.usernameRef, 'identity.usernameRef'),
+    password: await resolveIdentityField(ctx, identity.password, identity.passwordRef, 'identity.passwordRef'),
+  })
+  const base = { url: value.es.url, caCertPath, timeoutMs: value.es.requestTimeoutMs }
 
   // 个人库写身份：采纳/拒绝自己的 identity 候选只需要写自己的索引，不需要 teamWrite。
   if (role === 'personal-writer') {
-    if (single) {
-      return {
-        ok: true,
-        value: {
-          url: value.es.url,
-          caCertPath,
-          timeoutMs: value.es.requestTimeoutMs,
-          auth: { username: single.username, password: single.password },
-        },
+    if (singleMode) {
+      try {
+        return { ok: true, value: { ...base, auth: await singleAuth() } }
+      } catch (error) {
+        return { ok: false, error: String(error?.message ?? error) }
       }
     }
     return {
       ok: false,
-      error: '个人审核需要单账号身份（identity.username / password）；当前是读写分离部署，面板不能替你采纳。',
+      error: '个人审核需要单账号身份（identity.username / password 或其 Ref）；当前是读写分离部署，面板不能替你采纳。',
     }
   }
 
   if (role === 'consolidator') {
     // 有单账号且声明了 teamWrite，就用它自己（它自带 mem_team_write 角色）
-    if (single && value.identity.teamWrite) {
+    if (singleMode && identity.teamWrite) {
+      try {
+        return { ok: true, value: { ...base, auth: await singleAuth() } }
+      } catch (error) {
+        return { ok: false, error: String(error?.message ?? error) }
+      }
+    }
+    if (!has(identity.consolidatorUsername, identity.consolidatorUsernameRef) || !has(identity.consolidatorPassword, identity.consolidatorPasswordRef)) {
+      return { ok: false, error: '未配置整理身份（identity.consolidatorUsername / consolidatorPassword 或其 Ref），审核动作不可用' }
+    }
+    try {
       return {
         ok: true,
         value: {
-          url: value.es.url,
-          caCertPath,
-          timeoutMs: value.es.requestTimeoutMs,
-          auth: { username: single.username, password: single.password },
+          ...base,
+          auth: {
+            username: await resolveIdentityField(ctx, identity.consolidatorUsername, identity.consolidatorUsernameRef, 'identity.consolidatorUsernameRef'),
+            password: await resolveIdentityField(ctx, identity.consolidatorPassword, identity.consolidatorPasswordRef, 'identity.consolidatorPasswordRef'),
+          },
         },
       }
+    } catch (error) {
+      return { ok: false, error: String(error?.message ?? error) }
     }
-    const username = value.identity.consolidatorUsername
-    const password = value.identity.consolidatorPassword
-    if (!username || !password) {
-      return {
-        ok: false,
-        error: '未配置整理身份（identity.consolidatorUsername / consolidatorPassword），审核动作不可用',
-      }
+  }
+  if (singleMode) {
+    try {
+      return { ok: true, value: { ...base, auth: await singleAuth() } }
+    } catch (error) {
+      return { ok: false, error: String(error?.message ?? error) }
     }
+  }
+  if (!has(identity.readUsername, identity.readUsernameRef) || !has(identity.readPassword, identity.readPasswordRef)) {
+    return { ok: false, error: '插件配置缺少身份：要么给 identity.username/password（或其 Ref，推荐），要么给 readUsername/readPassword（或其 Ref）' }
+  }
+  try {
     return {
       ok: true,
       value: {
-        url: value.es.url,
-        caCertPath,
-        timeoutMs: value.es.requestTimeoutMs,
-        auth: { username, password },
+        ...base,
+        auth: {
+          username: await resolveIdentityField(ctx, identity.readUsername, identity.readUsernameRef, 'identity.readUsernameRef'),
+          password: await resolveIdentityField(ctx, identity.readPassword, identity.readPasswordRef, 'identity.readPasswordRef'),
+        },
       },
     }
+  } catch (error) {
+    return { ok: false, error: String(error?.message ?? error) }
   }
-  if (single) {
-    return {
-      ok: true,
-      value: {
-        url: value.es.url,
-        caCertPath,
-        timeoutMs: value.es.requestTimeoutMs,
-        auth: { username: single.username, password: single.password },
-      },
-    }
+}
+
+/**
+ * 阶段 53.2：给子进程 CLI 准备一份「已解析凭据」的配置副本。
+ * CLI 通过临时 .env 读密码，不认识凭据引用；这里按同样的优先级（Ref 优先）把值解析出来。
+ */
+async function resolveCliIdentity(ctx, config) {
+  const id = config.identity ?? {}
+  // ⚠️ 解析失败必须抛错（不回落明文）：ref 配置了却解析为空/非法时，静默用旧明文或空串
+  // 会让 CLI 拿着错误凭据去跑，报错变成「.env 缺少 MEM_*_PASSWORD」，与插件/面板口径不一致。
+  const has = (plain, ref) => Boolean(plain) || String(ref ?? '').trim() !== ''
+  const singleMode = has(id.username, id.usernameRef) && has(id.password, id.passwordRef)
+  const identity = { ...id }
+  if (singleMode) {
+    // 单账号模式：CLI 只读 MEM_USERNAME/MEM_PASSWORD（遗留字段用不到，不去解析未使用的 ref）
+    identity.username = await resolveIdentityField(ctx, id.username, id.usernameRef, 'identity.usernameRef')
+    identity.password = await resolveIdentityField(ctx, id.password, id.passwordRef, 'identity.passwordRef')
+  } else {
+    // 三账号模式：CLI 用固定用户名 mem-reader-<uid>/mem-writer/mem-consolidator + 三个密码
+    identity.readPassword = await resolveIdentityField(ctx, id.readPassword, id.readPasswordRef, 'identity.readPasswordRef')
+    identity.writerPassword = await resolveIdentityField(ctx, id.writerPassword, id.writerPasswordRef, 'identity.writerPasswordRef')
+    identity.consolidatorPassword = await resolveIdentityField(ctx, id.consolidatorPassword, id.consolidatorPasswordRef, 'identity.consolidatorPasswordRef')
   }
-  const credential = readCredentialOf(value.identity)
-  if (!credential) {
-    return { ok: false, error: '插件配置缺少身份：要么给 identity.username/password（推荐），要么给 readUsername/readPassword' }
-  }
-  return {
-    ok: true,
-    value: {
-      url: value.es.url,
-      caCertPath,
-      timeoutMs: value.es.requestTimeoutMs,
-      auth: credential,
-    },
-  }
+  return { ...config, identity }
 }
 
 function json(res, status, payload) {
@@ -273,6 +344,22 @@ function json(res, status, payload) {
     'content-length': Buffer.byteLength(body),
   })
   res.end(body)
+}
+
+/**
+ * 阶段 51：通知主插件清掉注入缓存（状态变更后旧文本不能继续被注入）。
+ *
+ * 面板是包的另一个入口，拿不到主插件 apply 闭包里的缓存实例；走
+ * `lib/inject-runtime.js` 的模块级单例（与 update-runtime 同一做法）。
+ * 测试或未构建产物里没有该文件、主插件也没加载时，按没有缓存处理（安全空操作）。
+ */
+async function invalidateInjectCacheForPanel(reason) {
+  try {
+    const runtime = await import('../lib/inject-runtime.js')
+    runtime.invalidateInjectCache?.(`panel:${reason}`)
+  } catch {
+    /* 没有构建产物或主插件没启用自动召回时，本来就没有注入缓存可清 */
+  }
 }
 
 const num = (value) => (typeof value === 'number' ? value : 0)
@@ -289,36 +376,6 @@ function indexNames(config) {
     // 没写的键一律 undefined（2026-11-01 自检因此拼出 `undefinedxqh`，ES 直接 403）。
     // 每个可选前缀都必须带兜底，别指望默认值在这里存在。
     searchLog: `${config.index.searchLogPrefix ?? 'search_log_'}${config.identity.userId}`,
-  }
-}
-
-/**
- * 复用 dsh 自己的鉴权闸（ctx.connection.admit）。
- *
- * 为什么必须有：dsh 的原生路由（/api/*）是逐路由调用 `connection.admit(req)` 才 401 的，
- * 不是全局中间件 —— 我们自己注册的 prefix 路由**不会自动被拦**。2026-10-26 实测：
- * 不带 token 从本机之外的地址打 `http://<宿主 IP>:3080/memory-es/api/memories` 返回 200 和全部记忆，
- * 而同主机的 `/api/health` 返回 401。等于把整个记忆库开给了同一网段的任何人。
- *
- * 取不到 connection 服务时**失败关闭**（503）：宁可面板不可用，也不能裸奔。
- * 返回 null = 放行；返回数字 = 该用这个 HTTP 状态拒绝。
- */
-function admitRequest(ctx, req) {
-  let connection
-  try {
-    connection = typeof ctx.get === 'function' ? ctx.get('connection') : ctx.connection
-  } catch {
-    connection = undefined
-  }
-  if (!connection || typeof connection.admit !== 'function') return 503
-  try {
-    const admission = connection.admit(req)
-    if (admission && typeof admission === 'object' && 'rejection' in admission) {
-      return Number(admission.rejection) || 401
-    }
-    return null
-  } catch {
-    return 401
   }
 }
 
@@ -340,6 +397,24 @@ function isPublicAssetRequest(rawUrl, method) {
   }
   const rel = pathname.startsWith(ROUTE) ? pathname.slice(ROUTE.length) || '/' : pathname
   return rel === '/skin-asset'
+}
+
+/**
+ * 阶段 52.1：面板 prefix 路由的路由级鉴权选择器（DSH 0.3.0-rc.2 起可用）。
+ *
+ * 宿主在进入 handler 之前按这个选择器走自己的授权链：`anonymous` 放行、
+ * `required` 要求已登录 Peer（未登录 401 / 跨域 403 / 准入服务不可用 503，
+ * 与宿主 `/api` 路由同一把尺子）。这样面板不再依赖 `connection` /
+ * `connection.authentication` 两个服务键——0.4.0-alpha.1 起它们改名，
+ * 旧写法会被后续 breaking 发布移除。只有「精确素材路径 + GET」匿名，其余一律 required。
+ */
+function memoryEsRouteAuth(request) {
+  // 缺 method 时按「未知」处理（不是 GET），确保失败关闭而不是误放行素材路径
+  const method = typeof request?.method === 'string' ? request.method : ''
+  let rawUrl = '/'
+  if (request?.url instanceof URL) rawUrl = `${request.url.pathname}${request.url.search}`
+  else if (typeof request?.url === 'string') rawUrl = request.url
+  return isPublicAssetRequest(rawUrl, method) ? 'anonymous' : 'required'
 }
 
 /**
@@ -393,6 +468,13 @@ function fieldTypeOf(key) {
   return field ? field.type : undefined
 }
 
+/** 阶段 53.1：本次配置写入是否还需要重启/重建插件（全部是 volatile 热字段才不需要） */
+function configWriteNeedsRestart(changes) {
+  return !changes.every(
+    (change) => EDITABLE.find((field) => field.path.join('.') === change.key)?.volatile === true,
+  )
+}
+
 /**
  * 把面板提交的字符串/布尔统一成配置里该有的类型。
  * 前端复选框传 true/false，输入框传字符串——这里一次收敛，别在写路径上散落类型判断。
@@ -409,8 +491,10 @@ function coerceFieldValue(change) {
 
 /** 能否审核 = 有团队库写权限：单账号 + teamWrite，或旧的整理身份 */
 function canReviewTeam(identity) {
-  if (identity?.username && identity?.password && identity?.teamWrite) return true
-  return Boolean(identity?.consolidatorUsername && identity?.consolidatorPassword)
+  const has = (plain, ref) => Boolean(plain) || (typeof ref === 'string' && ref.trim() !== '')
+  if (has(identity?.username, identity?.usernameRef) && has(identity?.password, identity?.passwordRef) && identity?.teamWrite) return true
+  return has(identity?.consolidatorUsername, identity?.consolidatorUsernameRef)
+    && has(identity?.consolidatorPassword, identity?.consolidatorPasswordRef)
 }
 
 /**
@@ -890,6 +974,8 @@ async function handleOverview(ctx, res) {
     .sort((a, b) => (a.updatedAt < b.updatedAt ? 1 : a.updatedAt > b.updatedAt ? -1 : 0))
     .slice(0, 5)
 
+  const readCredentialCheck = await describePanelCredential(ctx, config.identity.readPassword, config.identity.readPasswordRef)
+  const singleCredentialCheck = await describePanelCredential(ctx, config.identity.password, config.identity.passwordRef)
   json(res, 200, {
     ok: true,
     value: {
@@ -917,7 +1003,7 @@ async function handleOverview(ctx, res) {
         userId: config.identity.userId,
         defaultDomain: config.defaults.domain,
         embedding: { model: config.embedding.model, dims: config.embedding.dims, url: config.embedding.url },
-        hasCredentials: Boolean(config.identity.readUsername && config.identity.readPassword),
+        hasCredentials: readCredentialCheck.configured || singleCredentialCheck.configured,
         entryLabel: configRow.label ?? '',
       },
     },
@@ -1638,6 +1724,7 @@ async function handleDeleteMemory(ctx, res, req) {
       throw error
     }
   }
+  await invalidateInjectCacheForPanel('delete')
 
   const auditWritten = scope === 'team'
   console.error(`[memory-es-panel] 删除 ${scope} esId=${esId} deleted=${deleted} audit=${auditWritten} actor=${actor}`)
@@ -1781,6 +1868,7 @@ async function handleRestoreMemory(ctx, res, req) {
     ...(requeueDistill ? { distill_state: 'pending' } : {}),
     updated_at: now,
   }, { refresh: 'wait_for' })
+  await invalidateInjectCacheForPanel('restore')
 
   const embeddingMissing = !Array.isArray(source.embedding) || source.embedding.length === 0
   console.error(`[memory-es-panel] 恢复隔离 esId=${esId} embeddingMissing=${embeddingMissing} requeueDistill=${requeueDistill}`)
@@ -2550,6 +2638,7 @@ async function handleIdentityReview(ctx, res, req) {
     { status: target, updated_at: at, reviewed_at: at, reviewed_by: config.identity.userId, ...(note === '' ? {} : { review_note: note }) },
     { refresh: 'wait_for' },
   )
+  await invalidateInjectCacheForPanel('identity-review')
 
   // 审计：个人那份必写，共享那份尽力（与工具侧同口径）
   const auditDoc = {
@@ -2772,7 +2861,7 @@ async function handleReviewAction(ctx, res, docId, action, req) {
   if (!canReviewTeam(identity)) {
     return json(res, 403, {
       ok: false,
-      error: '当前部署没有配置整理身份（identity.consolidatorPassword），审核动作不可用；请联系管理员',
+      error: '当前部署没有配置整理身份（identity.consolidatorPassword 或其 Ref），审核动作不可用；请联系管理员',
     })
   }
 
@@ -2848,6 +2937,7 @@ async function handleReviewAction(ctx, res, docId, action, req) {
   }
 
   const updated = await writeClient.update(names.team, docId, patch, { refresh: 'wait_for' })
+  await invalidateInjectCacheForPanel('review-action')
 
   // 审计：失败不影响主操作（与 CLI 一致），但要在响应里说明
   const auditDoc = {
@@ -2901,9 +2991,10 @@ const EDITABLE = [
     label: '低置信拒答',
     type: 'boolean',
     default: false,
+    volatile: true,
     hint: '打开后「候选区分度不足」时返回空，而不是照给几条；实测 43 条契约 should 失败 10 → 3。同义词表 retrieval.synonyms 需在配置文件中配。',
   },
-  { path: ['defaults', 'domain'], label: '默认 domain', type: 'string', default: 'general' },
+  { path: ['defaults', 'domain'], label: '默认 domain', type: 'string', default: 'general', volatile: true },
   // 自动蒸馏：默认关，打开后每次 memory_save 会在后台多花一次模型调用。
   // ⚠️ provider/model 是**三条链路共用**的模型路由：自述(traits) 与日记(journal) 默认开启，
   //    它们不看 enabled 这个开关——所以哪怕蒸馏关着也必须填，否则自述恒 0 条、日记恒不写，
@@ -2924,7 +3015,7 @@ const EDITABLE = [
     default: '',
     hint: '必填。留空 = 自述恒 0 条候选、日记恒不写（不报错、不写日志）。例：deepseek-flash',
   },
-  { path: ['distill', 'timeoutMs'], label: '蒸馏超时(ms)', type: 'number', default: 30000 },
+  { path: ['distill', 'timeoutMs'], label: '蒸馏超时(ms)', type: 'number', default: 30000, volatile: true },
   // 阶段 9.4：人格内核允许在面板里直接改（改完写回 profile 配置，热重载后下一轮提示词生效）
   { path: ['persona', 'seed'], label: '人格内核', type: 'string', default: '', hint: '这段文字会进系统提示词；留空即不注入人格' },
   { path: ['persona', 'enabled'], label: '启用人格', type: 'boolean', default: true },
@@ -2963,6 +3054,7 @@ const EDITABLE = [
     label: '回看天数',
     type: 'number',
     default: 14,
+    volatile: true,
     hint: '提炼时回看最近多少天的记忆（1~90）',
   },
   {
@@ -2970,6 +3062,7 @@ const EDITABLE = [
     label: '每天最多候选',
     type: 'number',
     default: 5,
+    volatile: true,
     hint: '跨多次运行累计（定时一次 + 手动几次都算），默认 5',
   },
   {
@@ -2977,6 +3070,7 @@ const EDITABLE = [
     label: '单次上限',
     type: 'number',
     default: 5,
+    volatile: true,
     hint: '一次模型调用最多接受几条，默认 5',
   },
   {
@@ -2984,6 +3078,7 @@ const EDITABLE = [
     label: '判重阈值',
     type: 'number',
     default: 0.85,
+    volatile: true,
     hint: '同义判定的 kNN 余弦阈值，越高越严（0.7~0.99），默认 0.85；实测同义改写约 0.87，调到 0.88 以上等于不判重',
   },
   {
@@ -2991,6 +3086,7 @@ const EDITABLE = [
     label: '锚定条目阈值',
     type: 'number',
     default: 0.82,
+    volatile: true,
     hint: '对已设锚点（定稿）的自述判重更严（0.6~0.99），默认 0.82',
   },
   // 阶段 12：检索侧三个开关（默认都不改变现有行为）
@@ -2999,6 +3095,7 @@ const EDITABLE = [
     label: '缺省返回详略',
     type: 'string',
     default: 'full',
+    volatile: true,
     hint: 'full = 正文最多 500 字（默认）；summary = 摘要 + 120 字，省 ~73% token，模型需要时用 memory_get 展开',
   },
   {
@@ -3006,6 +3103,7 @@ const EDITABLE = [
     label: '同域条数上限',
     type: 'number',
     default: 0,
+    volatile: true,
     hint: '结果多样化：同一 domain 最多保留几条（0 = 关闭，默认关）',
   },
   {
@@ -3013,6 +3111,7 @@ const EDITABLE = [
     label: '效用信号强度',
     type: 'number',
     default: 0,
+    volatile: true,
     hint: '按 👍/👎 提权：score × (1 + w × log1p(点赞−点踩))；0 = 关闭（默认），负效用不惩罚',
   },
   // 阶段 12：命中后供给（会改变回答风格，默认关）
@@ -3021,6 +3120,7 @@ const EDITABLE = [
     label: '回答标注出处',
     type: 'boolean',
     default: false,
+    volatile: true,
     hint: '打开后模型引用记忆时会标 id 前 8 位；会改变回答风格，默认关',
   },
   // 自更新（2026-11-11）：用户要求「默认开、可关」。
@@ -3059,6 +3159,7 @@ async function handleConfigGet(ctx, res) {
   const configRow = findEntryRow(ctx)
   if (!configRow.ok) return json(res, 503, { ok: false, error: configRow.error })
   const value = configRow.value
+  const consolidatorCredentialCheck = await describePanelCredential(ctx, value.identity.consolidatorPassword, value.identity.consolidatorPasswordRef)
   json(res, 200, {
     ok: true,
     value: {
@@ -3073,6 +3174,7 @@ async function handleConfigGet(ctx, res) {
           type: field.type,
           value: missing ? field.default : raw,
           isDefault: missing,
+          hot: field.volatile === true,
         }
       }),
       // 2026-11-28 审计：只读区原来对**所有会话**下发 ES/embedding 地址、CA 绝对路径
@@ -3090,7 +3192,7 @@ async function handleConfigGet(ctx, res) {
             reader: value.identity.readUsername,
             writer: value.identity.writerUsername,
             consolidator: value.identity.consolidatorUsername,
-            consolidatorConfigured: Boolean(value.identity.consolidatorPassword),
+            consolidatorConfigured: consolidatorCredentialCheck.configured,
             embedding: `${value.embedding.model} @ ${value.embedding.url} (${value.embedding.dims}d)`,
           }
         : {
@@ -3237,14 +3339,17 @@ async function handleConfigWrite(ctx, res, req) {
     }
   }
 
+  const restartRequired = configWriteNeedsRestart(changes)
   json(res, 200, {
     ok: true,
     value: {
       saved: changes.map((change) => change.key),
       ...(seedWarn ? { warn: seedWarn } : {}),
-      // 关键提示：插件在 apply() 时建好 ES 客户端，配置变更必须重启 dsh 才真正生效
-      restartRequired: true,
-      note: '已保存到 profile 配置。ES 客户端在插件加载时建立，需重启 dsh 后才生效（容器里是 docker restart <容器名>）。',
+      // 阶段 53.1：volatile 字段由宿主原地更新，下一次操作即生效；其余字段仍需重建插件
+      restartRequired,
+      note: !restartRequired
+        ? '已保存到 profile 配置；本次只改了热生效字段，下一轮操作即生效，无需重启。'
+        : '已保存到 profile 配置。ES 客户端等连接/注册参数在插件加载时建立，需重启 dsh 后才生效（容器里是 docker restart <容器名>）。',
     },
   })
 }
@@ -4464,6 +4569,7 @@ async function setDocStatus(ctx, res, body, nextStatus) {
         created_at: now,
         updated_at: now,
       }, { id: coldMemoryId, refresh: 'wait_for' })
+      await invalidateInjectCacheForPanel('doc-archive')
     } catch (error) {
       // 归档已完成，冷引用失败只提示——不回滚状态（回滚会变成半成品归档）
       note = `冷引用写入失败：${String(error?.message ?? error).slice(0, 120)}`
@@ -4513,6 +4619,7 @@ async function setDocStatus(ctx, res, body, nextStatus) {
           failures.push(`cold ref ${id}: ${msg.slice(0, 80)}`)
         }
       }
+      if (cleared > 0) await invalidateInjectCacheForPanel('doc-restore')
       note = `已清理 ${cleared}/${coldIds.length} 条冷引用`
       // 切片上的 cold_memory_id **不清空**：它记录「这篇上次归档时留下的冷引用」，
       // 留着无害（下次归档覆盖），清空反而要多写一轮。恢复后再恢复会重复删同一个 id，
@@ -4571,7 +4678,15 @@ async function handleConsolidate(ctx, res, req) {
   const args = apply ? ['--auto', '--apply'] : ['--auto']
   if (targetUser !== config.identity.userId) args.push('--user', targetUser)
 
-  const result = await runCli(config, args, { timeoutMs: 180_000, stateDir: STATE_DIR })
+  let cliConfig
+  try {
+    cliConfig = await resolveCliIdentity(ctx, config)
+  } catch (error) {
+    return json(res, 503, { ok: false, error: String(error?.message ?? error) })
+  }
+  const result = await runCli(cliConfig, args, { timeoutMs: 180_000, stateDir: STATE_DIR })
+  // 预演不写库；apply 即便非零退出也可能已部分写入，同样通知主插件清注入缓存
+  if (apply) await invalidateInjectCacheForPanel('consolidate')
   json(res, 200, {
     ok: true,
     value: {
@@ -4601,7 +4716,13 @@ async function handleExport(ctx, res, req) {
   if (!cliAvailable()) {
     return json(res, 503, { ok: false, error: 'CLI 源码未随面板部署，无法导出' })
   }
-  const result = await runCli(config, ['--export', dir], { timeoutMs: 60_000, stateDir: STATE_DIR })
+  let cliConfig
+  try {
+    cliConfig = await resolveCliIdentity(ctx, config)
+  } catch (error) {
+    return json(res, 503, { ok: false, error: String(error?.message ?? error) })
+  }
+  const result = await runCli(cliConfig, ['--export', dir], { timeoutMs: 60_000, stateDir: STATE_DIR })
   json(res, 200, {
     ok: true,
     value: { dir, exitCode: result.code, lines: summarize(result.stdout), stderr: result.stderr.slice(-2000) },
@@ -4961,15 +5082,15 @@ async function selfTest(ctx) {
       searchLogInfo = `HTTP ${searchLogRes.status} 非 JSON`
     }
 
-    // 凭据体检：只打长度不打值。整理任务报「.env 缺少 MEM_USERNAME/MEM_PASSWORD」时，
-    // 先看这一行——passwordLen=0 说明配置没读到凭据，非 0 说明是写盘或 CLI 解析的问题。
+    // 凭据体检：阶段 53.2 起用 describe 报「已配置/来源/掩码」，绝不打印明文值。
     {
       const cfgRow = findEntryRow(ctx)
       if (cfgRow.ok) {
         const idn = cfgRow.value.identity
+        const pwCheck = await describePanelCredential(ctx, idn.password, idn.passwordRef)
         console.error(
           `[记忆库面板] 凭据体检 | userId=${idn.userId || '(空)'} username=${idn.username || '(空)'} ` +
-            `passwordLen=${String(idn.password ?? '').length} teamWrite=${Boolean(idn.teamWrite)}`,
+            `password=${pwCheck.configured ? `已配置${pwCheck.source ? `(${pwCheck.source})` : ''}` : '未配置'} teamWrite=${Boolean(idn.teamWrite)}`,
         )
       }
     }
@@ -5007,22 +5128,10 @@ export function apply(ctx) {
     const dispose = ctx.webServer.register({
       kind: 'prefix',
       path: ROUTE,
-      handler: (req, res) => {
-        // 星图素材（背景立绘 / 背景视频）免登录：它是随包发布的纯视觉资源，
-        // 不含任何记忆内容；而 <img>/<video> 的请求一旦因 cookie 状态被 401，
-        // 表现为"背景整片空白"，排查成本极高（2026-11-18 已踩过一次）。
-        // ⚠️ 判据必须走 isPublicAssetRequest（解析 pathname + 只认 GET）：
-        // 用原始 URL 子串会被 `?x=/skin-asset` 绕过（2026-11-28 审计 blocker）。
-        if (isPublicAssetRequest(req.url, req.method)) return handle(ctx, req, res)
-        // 鉴权必须在任何业务分支之前：漏一次就等于整个记忆库对外开放
-        const rejection = admitRequest(ctx, req)
-        if (rejection !== null) {
-          res.writeHead(rejection, { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store' })
-          res.end(rejection === 503 ? 'memory-es panel: 鉴权服务不可用，已拒绝请求\n' : 'unauthorized\n')
-          return
-        }
-        return handle(ctx, req, res)
-      },
+      // 阶段 52.1：授权交给宿主在进入 handler 前完成（此前手写 admitRequest 会在
+      // 0.4 的关联服务键改名后被移除，且多一份与宿主不一致的拒绝路径）
+      auth: memoryEsRouteAuth,
+      handler: (req, res) => handle(ctx, req, res),
     })
     console.error(`[记忆库面板] 已注册只读接口 ${ROUTE}/{overview,memories,review/pending,config,maintenance}`)
     void selfTest(ctx)
@@ -5038,7 +5147,7 @@ export function apply(ctx) {
  */
 // 纯函数导出给测试用（不改变运行行为）：口径、配置合并、行匹配最容易悄悄错的地方
 export {
-  admitRequest,
+  memoryEsRouteAuth,
   isPublicAssetRequest,
   resolveExportDir,
   // 顶层路由器：2026-11-11 审查 #32 之前**从未被测**。它的 405 守卫夹在路由表中间，
@@ -5051,6 +5160,9 @@ export {
   applyConfigChanges,
   coerceFieldValue,
   fieldTypeOf,
+  configWriteNeedsRestart,
+  resolveClientConfig,
+  resolveCliIdentity,
   entryLabels,
   findEntryRow,
   handleCapabilities,
@@ -5095,8 +5207,6 @@ export {
   EDITABLE,
 }
 
-// DSH 0.3 起服务对象是可追踪代理：调用 connection.admit() 会访问
-// connection.authentication，插件必须把这两个依赖都声明在 inject 里，
-// 否则会抛 "cannot get property \"connection.authentication\" without inject"，
-// 面板路由表现为 401（前端提示「/memory-es/api 路由未注册」）。
-export const inject = ['webServer', 'configEditor', 'connection', 'connection.authentication']
+// 阶段 52.1：鉴权改走路由级 auth 选择器后，不再依赖 connection / connection.authentication
+// 两个服务键（0.4.0-alpha.1 起关联服务键从 . 改为 :，旧键后续会被移除）。
+export const inject = ['webServer', 'configEditor']

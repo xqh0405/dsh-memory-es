@@ -21,7 +21,8 @@ import { join } from 'node:path'
 
 import { Config, missingRouteWarning, personalIndexName, validateConfig, type ConfigType } from './config.ts'
 import { createEmbedder } from './embedding.ts'
-import { createEsClient } from './es/http.ts'
+import { createEsClient, EsError } from './es/http.ts'
+import { resolveCredentialRef } from './credentials.ts'
 import { defineSaveTool, saveMemory, type SaveDeps } from './memory/save.ts'
 import {
   dateKey,
@@ -42,6 +43,7 @@ import { isDue, readUpdateState, runUpdate, type UpdateDeps } from './update.ts'
 import { setUpdateDeps } from './update-runtime.ts'
 import { normalizeContent } from './fragment.ts'
 import { createInjectResultCache } from './inject-cache.ts'
+import { invalidateInjectCache, registerInjectInvalidator } from './inject-runtime.ts'
 import type { Projected } from './fragment.ts'
 import { defineTraitsTool, runTraitsJob, TRAITS_SYSTEM } from './memory/traits.ts'
 import { defineReviewTool } from './memory/review.ts'
@@ -104,32 +106,54 @@ export function apply(ctx: Context, config: ConfigType): void {
   //  · 单账号（推荐）：一人一个 ES 账号，个人库读写都由它承担，团队库权限交给角色；
   //  · 旧的三账号：reader 只读、writer 唯一写入口。
   // 单账号优先，缺了才回落到旧的读/写两个身份。
+  // 阶段 53.2：`*Ref` 非空时优先于明文；每次请求现解析（凭据轮换下一次请求即生效）。
   const singleAccount =
-    config.identity.username !== '' && config.identity.password !== ''
-      ? { username: config.identity.username, password: config.identity.password }
-      : null
-  const readerCredential = singleAccount ?? {
-    username: config.identity.readUsername,
-    password: config.identity.readPassword,
+    (config.identity.username.trim() !== '' || (config.identity.usernameRef ?? '').trim() !== '')
+    && (config.identity.password !== '' || (config.identity.passwordRef ?? '').trim() !== '')
+  const resolveIdentityField = async (plain: string, ref: string, label: string): Promise<string> => {
+    const refName = (ref ?? '').trim()
+    if (refName === '') return plain
+    let value: string | undefined
+    try {
+      value = await resolveCredentialRef(ctx, refName)
+    } catch (error) {
+      throw new EsError(`ES 凭据引用 ${refName}（${label}）解析失败`, { kind: 'config', cause: error })
+    }
+    if (value === undefined) {
+      throw new EsError(`ES 凭据引用 ${refName}（${label}）未配置或解析为空`, { kind: 'config' })
+    }
+    return value
   }
-  const writerCredential = singleAccount ?? {
-    username: config.identity.writerUsername,
-    password: config.identity.writerPassword,
+  const credentialResolver = (role: 'reader' | 'writer') => async (): Promise<{ username: string; password: string }> => {
+    if (singleAccount) {
+      return {
+        username: await resolveIdentityField(config.identity.username, config.identity.usernameRef, 'identity.usernameRef'),
+        password: await resolveIdentityField(config.identity.password, config.identity.passwordRef, 'identity.passwordRef'),
+      }
+    }
+    if (role === 'reader') {
+      return {
+        username: await resolveIdentityField(config.identity.readUsername, config.identity.readUsernameRef, 'identity.readUsernameRef'),
+        password: await resolveIdentityField(config.identity.readPassword, config.identity.readPasswordRef, 'identity.readPasswordRef'),
+      }
+    }
+    return {
+      username: await resolveIdentityField(config.identity.writerUsername, config.identity.writerUsernameRef, 'identity.writerUsernameRef'),
+      password: await resolveIdentityField(config.identity.writerPassword, config.identity.writerPasswordRef, 'identity.writerPasswordRef'),
+    }
   }
 
   const reader = createEsClient({
     url: config.es.url,
     caCertPath: config.es.caCertPath,
     requestTimeoutMs: config.es.requestTimeoutMs,
-    username: readerCredential.username,
-    password: readerCredential.password,
+    resolveAuth: credentialResolver('reader'),
   })
   const writer = createEsClient({
     url: config.es.url,
     caCertPath: config.es.caCertPath,
     requestTimeoutMs: config.es.requestTimeoutMs,
-    username: writerCredential.username,
-    password: writerCredential.password,
+    resolveAuth: credentialResolver('writer'),
   })
   const embed = createEmbedder({
     url: config.embedding.url,
@@ -172,19 +196,26 @@ export function apply(ctx: Context, config: ConfigType): void {
   const userId = config.identity.userId
   const personalPrefix = config.index.personalPrefix
 
-  // 阶段 12：config 里是 string，这里收窄到 DetailLevel（非法值已被 validateConfig 拦在启动前）
+  // 阶段 12 / 53.1：这些字段是 volatile 引用，用 getter 每次读当前值，
+  // 面板/编辑器改完下一轮检索立刻生效，不重建插件。
   const retrieval = {
     ...config.retrieval,
-    defaultDetail: (config.retrieval.defaultDetail === 'summary' ? 'summary' : 'full') as 'summary' | 'full',
+    get defaultDetail() {
+      return (config.retrieval.defaultDetail.get() === 'summary' ? 'summary' : 'full') as 'summary' | 'full'
+    },
+    get maxPerDomain() {
+      return config.retrieval.maxPerDomain.get()
+    },
+    get abstainOnLowConfidence() {
+      return config.retrieval.abstainOnLowConfidence?.get() === true
+    },
   }
-
-  /**
-   * 阶段 38：注入结果缓存的清空钩子。
-   *
-   * 声明在工具注册之前、由注入 effect 赋值：save 之后必须让「同一 query」立刻能查到
-   * 新内容，否则 10 分钟 TTL 会变成「刚记住却查不到」。
-   */
-  let clearInjectResultCache: () => void = () => {}
+  const ranking = {
+    ...config.ranking,
+    get utilityWeight() {
+      return config.ranking.utilityWeight.get()
+    },
+  }
 
   // 阶段 9：本会话最近命中的短期缓存（进程内、有 TTL）。
   // search 写、save 读——「检索原文再摄取」的判据只能靠它（全库相似是值钱的同义改写）。
@@ -201,7 +232,10 @@ export function apply(ctx: Context, config: ConfigType): void {
     // 只用于建边时区分文档边（2026-11-10 审查 P5/#20）：
     // related 里已有文档边时不能按权重截断，否则记忆边被整组挤掉
     docPrefix: config.index.docPrefix,
-    defaultDomain: config.defaults.domain,
+    // 阶段 53.1：热生效——每次保存时读当前值
+    get defaultDomain() {
+      return config.defaults.domain.get()
+    },
     // 阶段 24：写开关（全局 + 按域覆盖）；闸在 saveMemory 里，内部调用也过
     writeMode: config.governance.write,
     writeModeByDomain: config.governance.perDomain,
@@ -218,19 +252,23 @@ export function apply(ctx: Context, config: ConfigType): void {
     },
     // 阶段 9：准入屏障与近似去重提示
     admission: { enabled: config.admission.enabled },
-    similar: {
-      enabled: config.admission.similarEnabled,
-      score: config.admission.similarScore,
-      dims: config.embedding.dims,
+    get similar() {
+      return {
+        enabled: config.admission.similarEnabled.get(),
+        score: config.admission.similarScore.get(),
+        dims: config.embedding.dims,
+      }
     },
     recentRecalls: () => recallCache.recent(userId),
     // 阶段 37：常驻段写入侧硬预算，与注入侧同一口径（见 save.ts 的 pinnedBudgetUsed）
-    pinnedBudget: { maxChars: config.recallInject.pinnedMaxChars },
+    get pinnedBudget() {
+      return { maxChars: config.recallInject.pinnedMaxChars.get() }
+    },
     log: (event) => logger.info('save %o', event),
     // 入库后立刻返回，蒸馏在后台跑；失败只记日志，条目留在 distill_state=pending
     onSaved: ({ memoryId, content, domain, route }) => {
-      // 阶段 38：新条目必须能被下一次同 query 检索看到，先清注入缓存
-      clearInjectResultCache()
+      // 阶段 38 / 51：新条目必须能被下一次同 query 检索看到，走统一失效入口
+      invalidateInjectCache('save')
       if (!distillEnabled) return
       void runDistillJob(
         {
@@ -243,13 +281,17 @@ export function apply(ctx: Context, config: ConfigType): void {
           llm: getLlm() as never,
           provider: config.distill.provider,
           model: config.distill.model,
-          timeoutMs: config.distill.timeoutMs,
+          timeoutMs: config.distill.timeoutMs.get(),
           localChat,
+          sourceSupport: config.distill.sourceSupport,
+          onDistilled: () => invalidateInjectCache('distill-job'),
           log: (event) => logger.info('distill-run %o', event),
         },
         { memoryId, content, domain, route },
       )
     },
+    // 阶段 51：去重分支升级 pinned / 并发去重删除也会改变读路径，单独通知失效
+    onInvalidated: (reason) => invalidateInjectCache(reason),
   }
 
   ctx.effect(() => ctx.tools.register(defineSaveTool(saveDeps)), 'dsh-memory-es.save')
@@ -266,7 +308,10 @@ export function apply(ctx: Context, config: ConfigType): void {
   if (config.autoCapture.enabled) {
     const captureCfg = {
       ...config.autoCapture,
-      domain: config.autoCapture.domain === '' ? config.defaults.domain : config.autoCapture.domain,
+      // 阶段 53.1：autoCapture.domain 留空时跟 defaults.domain（volatile）走
+      get domain() {
+        return config.autoCapture.domain === '' ? config.defaults.domain.get() : config.autoCapture.domain
+      },
     }
     /**
      * 抽取：本地 4b 优先，失败回落宿主模型。
@@ -341,6 +386,7 @@ export function apply(ctx: Context, config: ConfigType): void {
         if ((result.similar_to ?? []).length > 0) {
           try {
             await saveDeps.writer.delete?.(personalIndexFor(personalPrefix, userId), result.memory_id, { refresh: 'wait_for' })
+            invalidateInjectCache('auto-capture-rollback')
             logger.info('auto-capture 近似重复，已回滚写入 %s（近邻 %d 条）', result.memory_id, result.similar_to?.length ?? 0)
           } catch (err) {
             logger.info('auto-capture 近似重复但回滚失败：%s', String(err).slice(0, 200))
@@ -420,9 +466,11 @@ export function apply(ctx: Context, config: ConfigType): void {
           llm: getLlm() as never,
           provider: config.distill.provider,
           model: config.distill.model,
-          timeoutMs: config.distill.timeoutMs,
+          timeoutMs: config.distill.timeoutMs.get(),
           localChat,
           attempts,
+          sourceSupport: config.distill.sourceSupport,
+          onDistilled: () => invalidateInjectCache('distill-sweep'),
           log: (event) => logger.info('distill-sweep %o', event),
         })
           .then((result) => {
@@ -470,7 +518,7 @@ export function apply(ctx: Context, config: ConfigType): void {
           dims: config.embedding.dims,
           retrieval,
           confidence: config.confidence,
-          ranking: config.ranking,
+          ranking,
           // 阶段 6.3：情绪一致召回读当前心情（同步读缓存，不额外打 ES）
           mood: () => mood.state,
           hitRecorder: writer,
@@ -530,6 +578,7 @@ export function apply(ctx: Context, config: ConfigType): void {
           writeMode: config.governance.write,
           reader,
           writer,
+          onStatusChanged: () => invalidateInjectCache('status'),
           log: (event) => logger.info('status %o', event),
         }),
       ),
@@ -561,6 +610,8 @@ export function apply(ctx: Context, config: ConfigType): void {
           reader,
           writer,
           embed,
+          sourceSupport: config.distill.sourceSupport,
+          onDistilled: () => invalidateInjectCache('distill'),
           log: (event) => logger.info('distill %o', event),
         }),
       ),
@@ -635,6 +686,7 @@ export function apply(ctx: Context, config: ConfigType): void {
           writeMode: config.governance.write,
           reader,
           writer,
+          onRolledBack: () => invalidateInjectCache('history-rollback'),
           now: () => new Date(),
           log: (event) => logger.info('history %o', event),
         }),
@@ -654,6 +706,7 @@ export function apply(ctx: Context, config: ConfigType): void {
           auditPrefix: config.index.auditPrefix,
           reader,
           writer,
+          onReviewed: () => invalidateInjectCache('review'),
           now: () => new Date(),
           log: (event) => logger.info('review %o', event),
         }),
@@ -672,13 +725,21 @@ export function apply(ctx: Context, config: ConfigType): void {
     embed,
     dims: config.embedding.dims,
     // 每天最多写几条候选（跨多次运行累计）：没有它，定时一次 + 手动几次就能攒十几条待审
-    maxPerDay: config.traits.maxPerDay,
+    get maxPerDay() {
+      return config.traits.maxPerDay.get()
+    },
     // 存量闸（待审不能超过 maxPending 条，超过不继续增长）
     maxPending: config.traits.maxPending,
     // 单次模型返回上限与判重阈值
-    maxOutput: config.traits.maxOutput,
-    dedupMinScore: config.traits.dedupMinScore,
-    dedupMinScoreAnchored: config.traits.dedupMinScoreAnchored,
+    get maxOutput() {
+      return config.traits.maxOutput.get()
+    },
+    get dedupMinScore() {
+      return config.traits.dedupMinScore.get()
+    },
+    get dedupMinScoreAnchored() {
+      return config.traits.dedupMinScoreAnchored.get()
+    },
     now: () => new Date(),
     summarize: summarizeTraits,
     log: (event: Record<string, unknown>) => logger.info('traits %o', event),
@@ -705,9 +766,9 @@ export function apply(ctx: Context, config: ConfigType): void {
         const dueMinutes = minutesOfDay(config.traits.at, { hour: 2, minute: 30 })
         if (zoned.hour * 60 + zoned.minute < dueMinutes) return
         lastRunDate = today
-        logger.info('traits: 到点自动提炼（回看 %d 天）', config.traits.days)
+        logger.info('traits: 到点自动提炼（回看 %d 天）', config.traits.days.get())
         runTraitsJob(traitsDeps, {
-          days: config.traits.days,
+          days: config.traits.days.get(),
           summarize: (prompt) => summarizeTraits(prompt),
         })
           .then((result) => {
@@ -745,19 +806,18 @@ export function apply(ctx: Context, config: ConfigType): void {
 
   ctx.effect(() => ctx.systemPrompt.section(MEMORY_PROMPT_SECTION), 'dsh-memory-es.prompt')
 
-  // 阶段 12「命中后供给」：引用格式要求是可选段（默认关）。
-  // 条件在 apply 期间求值——改这个开关需要重启 dsh web 才生效，与检索参数一致。
-  if (config.prompt?.citation === true) {
-    ctx.effect(
-      () =>
-        ctx.systemPrompt.section({
-          name: CITATION_SECTION_NAME,
-          order: CITATION_SECTION_ORDER,
-          text: CITATION_PROMPT,
-        }),
-      'dsh-memory-es.prompt-citation',
-    )
-  }
+  // 阶段 12 / 53.1「命中后供给」：引用格式要求是可选段（默认关）。
+  // 段始终注册，但 text 动态读 volatile 配置：关着时返回空串（宿主会修剪为空、不进入提示词），
+  // 打开后下一轮组装即生效，不需要重建插件。
+  ctx.effect(
+    () =>
+      ctx.systemPrompt.section({
+        name: CITATION_SECTION_NAME,
+        order: CITATION_SECTION_ORDER,
+        text: () => (config.prompt.citation.get() === true ? CITATION_PROMPT : ''),
+      }),
+    'dsh-memory-es.prompt-citation',
+  )
 
   /**
    * 阶段 9.1 + 9.3：人格段 = 内核 seed + 已生效的表层条目。
@@ -868,6 +928,7 @@ export function apply(ctx: Context, config: ConfigType): void {
       writeMode: config.governance.write,
       reader,
       writer,
+      onJournalWritten: () => invalidateInjectCache('journal'),
       now: () => new Date(),
       log: (event: Record<string, unknown>) => logger.info('journal %o', event),
       summarize: (prompt: string, system: string) => summarizeTraits(prompt, system),
@@ -1156,7 +1217,7 @@ export function apply(ctx: Context, config: ConfigType): void {
               dims: config.embedding.dims,
               retrieval,
               confidence: config.confidence,
-              ranking: config.ranking,
+              ranking,
               mood: () => mood.state,
               signal,
               // 故意不给 hitRecorder / recorder / searchLogIndex / recallCache：
@@ -1218,11 +1279,21 @@ export function apply(ctx: Context, config: ConfigType): void {
        * 三条口径：
        *  · key 用 `normalizeContent`：同一句话的全半角/空白差异不该各算一次；
        *  · `cacheTtlMs` 同时是开关（设 0 = 关闭），TTL 默认 10 分钟；
-       *  · save 成功后清空（见 apply 里的 clearInjectResultCache）——否则会「刚记住却查不到」。
+       *  · 统一失效入口 `invalidateInjectCache(reason)`（阶段 51）——save / 状态变更 /
+       *    蒸馏 / 审核 / 回滚 / 日记 / 面板写入都会清它，否则会「刚记住却查不到」或
+       *    「已归档却还在注入」。
        */
       type InjectRecordShape = Omit<InjectRecord, 'ts' | 'agent' | 'query' | 'ms' | 'embedCached'>
       const injectResultCache = createInjectResultCache<InjectRecordShape>({ ttlMs: inject.cacheTtlMs })
-      clearInjectResultCache = () => injectResultCache.clear()
+      // 阶段 51：代际计数——失效前已发起的 recall 回来后不能把旧结果写回缓存
+      let cacheGeneration = 0
+      // 阶段 51：注册到跨入口单例——面板的写路由（panel/index.js）也通过它清同一份缓存
+      const disposeInvalidator = registerInjectInvalidator((reason) => {
+        cacheGeneration += 1
+        const had = injectResultCache.size
+        injectResultCache.clear()
+        if (had > 0) logger.info('注入缓存已清空（%s，%d 条）', reason, had)
+      })
       // 落盘通道：插件 logger 不进 docker logs，这是唯一能在命令行验收的入口
       const injectLogPath = resolveInjectPath(inject.logPath)
       const injectWriter = createShadowWriter<InjectRecord>(injectLogPath)
@@ -1257,14 +1328,30 @@ export function apply(ctx: Context, config: ConfigType): void {
           assembleSeq.set(agentKey, 0)
 
           // 阶段 20：预热。即发即忘、超时放弃——它只抢在 assemble 之前，绝不拖住消息主流程。
-          if (!inject.prewarm.enabled) return
+          if (!inject.prewarm.enabled.get()) return
           void cachedEmbed
-            .embed(prewarmKey(trimmed), { signal: AbortSignal.timeout(inject.prewarm.timeoutMs) })
+            .embed(prewarmKey(trimmed), { signal: AbortSignal.timeout(inject.prewarm.timeoutMs.get()) })
             .catch(() => {
               // 预热失败 = 没预热。assemble 时照常实时算，不该留下任何痕迹
             })
         },
       )
+
+      /**
+       * 阶段 52.3：按 agent 存的状态在 agent 销毁/重建时清掉。
+       *
+       * `lastMessage` 与 `assembleSeq` 都只写不删；长跑 Web Host（多会话、子代理）下
+       * 会一直累积。`agent/disposed` 释放，`agent/created` 同 id 重建时也先清干净。
+       */
+      const resetAgentState = (payload: { agent?: { id?: string } }): undefined => {
+        const id = String(payload?.agent?.id ?? '')
+        if (id === '') return undefined
+        lastMessage.delete(id)
+        assembleSeq.delete(id)
+        return undefined
+      }
+      const forgetOnCreated = ctx.on('agent/created', resetAgentState)
+      const forgetOnDisposed = ctx.on('agent/disposed', resetAgentState)
 
       /**
        * 阶段 32：取 pinned 段。
@@ -1276,7 +1363,7 @@ export function apply(ctx: Context, config: ConfigType): void {
        */
       const pinnedIndex = personalIndexName(config)
       const fetchPinned = async (signal: AbortSignal): Promise<Projected[]> => {
-        if (!inject.pinnedEnabled || inject.pinnedMaxChars <= 0) return []
+        if (!inject.pinnedEnabled.get() || inject.pinnedMaxChars.get() <= 0) return []
         try {
           const res = await reader.search(
             pinnedIndex,
@@ -1295,14 +1382,26 @@ export function apply(ctx: Context, config: ConfigType): void {
 
       const recall = async (query: string, agentId: string, seq: number, modelId: string | undefined): Promise<string> => {
         // 注入预算是 reader 模型的函数：按模型覆盖（空表 = 全局预算，行为完全不变）
-        const budget = resolveModelBudget(modelId, inject.modelBudgets, {
-          maxItems: inject.maxItems,
-          maxChars: inject.maxChars,
+        const budget = resolveModelBudget(modelId, inject.modelBudgets.get(), {
+          maxItems: inject.maxItems.get(),
+          maxChars: inject.maxChars.get(),
         })
         const startedAt = Date.now()
+        /** 阶段 55：把检索状态与注入预算裁剪合成一个状态（empty > truncated > filtered > ok） */
+        const injectionState = (
+          state: InjectRecordShape['state'],
+          hits: number,
+          dropped: number,
+        ): InjectRecordShape['state'] => {
+          if (state === undefined) return undefined
+          if (hits === 0) return 'empty'
+          if (dropped > 0) return 'truncated'
+          return state
+        }
         // key 带上 agentId：这份缓存是**进程级**的（一个插件实例一份），不加 agent
         // 会让同一容器里并发的两个会话互相复用对方的注入文本（2026-11-20 巡检发现）。
         const cacheKey = `${agentId}\u0000${normalizeContent(query)}`
+        const generationAtStart = cacheGeneration
         // get 内部会刷 LRU 并丢弃过期项；ttlMs<=0 时直接返回 undefined（缓存关闭）
         const cachedResult = injectResultCache.get(cacheKey)
         // 预热命中与否：只看缓存里有没有这条向量（与 search 内部用的是同一个 key）。
@@ -1325,7 +1424,7 @@ export function apply(ctx: Context, config: ConfigType): void {
         // 2026-11-18：同轮重复注入。turnOnce 打开时只有本轮首个 step 真注入，
         // 后续 step 落一条 skipped_same_turn 就返回——**不写缓存**，因为下一次新轮
         // 仍要从 ES 取最新结果（缓存键是 query，留着会让新轮拿到旧文本）。
-        if (shouldSkipRepeatInjection(seq, inject.turnOnce)) {
+        if (shouldSkipRepeatInjection(seq, inject.turnOnce.get())) {
           writeRecord({
             outcome: 'skipped_same_turn',
             hits: 0,
@@ -1345,7 +1444,7 @@ export function apply(ctx: Context, config: ConfigType): void {
         }
 
         // 整轮注入共用一个 deadline：pinned 与检索串行时不能各自计时（否则可达 2×timeoutMs）
-        const deadline = AbortSignal.timeout(inject.timeoutMs)
+        const deadline = AbortSignal.timeout(inject.timeoutMs.get())
         // pinned 段先取：它不依赖检索结果，检索超时/低分时它仍然要进
         const pinnedHits = await fetchPinned(deadline)
 
@@ -1360,8 +1459,8 @@ export function apply(ctx: Context, config: ConfigType): void {
           const composed = composeInjection({
             pinned: pinnedHits,
             hits,
-            pinnedEnabled: inject.pinnedEnabled,
-            pinnedMaxChars: inject.pinnedMaxChars,
+            pinnedEnabled: inject.pinnedEnabled.get(),
+            pinnedMaxChars: inject.pinnedMaxChars.get(),
             maxItems: budget.maxItems,
             maxChars: budget.maxChars,
           })
@@ -1378,7 +1477,7 @@ export function apply(ctx: Context, config: ConfigType): void {
         // 实测 top1 恒在 0.695~0.743（< midBandFloor 0.76）→ 必然 low_confidence。
         // 跳过检索段只注 pinned：省一次 embed + 一次 ES 检索（实测一名成员 3 天 537 次）。
         // 注意必须在 fetchPinned 之后：常驻段照常注入，这是短指令回合唯一有价值的部分。
-        if (inject.shortCommandSkip && isShortCommand(query)) {
+        if (inject.shortCommandSkip.get() && isShortCommand(query)) {
           const only = compose([])
           writeRecord({
             outcome: 'short_query',
@@ -1407,7 +1506,7 @@ export function apply(ctx: Context, config: ConfigType): void {
               dims: config.embedding.dims,
               retrieval,
               confidence: config.confidence,
-              ranking: config.ranking,
+              ranking,
               mood: () => mood.state,
               signal: deadline,
               // 传 log：否则 search.ts 的 log 默认 noop，它在 catch 里算好的
@@ -1416,14 +1515,14 @@ export function apply(ctx: Context, config: ConfigType): void {
             },
             // limit 多取两条：预算裁剪会丢掉末尾，与影子召回同一口径。
             // explain: true 只为拿到 top1 的向量分数——note 分不出闲聊与相关（见 passesInjectGate）
-            { query: query.slice(0, 400), limit: inject.maxItems + 2, detail: 'summary', explain: true },
+            { query: query.slice(0, 400), limit: inject.maxItems.get() + 2, detail: 'summary', explain: true },
           )
           const top1Score = result.receipts?.[0]?.knn_score
           const gate = passesInjectGate({
             note: result.note,
             vectorScore: top1Score,
             degraded: result.degraded,
-            minScore: inject.minScore,
+            minScore: inject.minScore.get(),
           })
           if (!gate) {
             // 区分两种「不注入」：note 本来就不是 ok，vs 分数不够（噪声）。
@@ -1445,10 +1544,11 @@ export function apply(ctx: Context, config: ConfigType): void {
               ...(only.dropped.length === 0 ? {} : { dropped: only.dropped }),
               ...(only.pinnedItems.length > 0 && only.items.length === 0 ? { pinnedOnly: true } : {}),
               ...(top1Score === undefined ? {} : { top1Score }),
+              state: injectionState(result.state, result.hits.length, only.dropped.length),
             }
             writeRecord(failureRecord)
             // 低分/低置信也缓存：同一 query 在同一 TTL 内结果不会变，重算只是白花一次检索
-            injectResultCache.set(cacheKey, only.text, failureRecord)
+            if (cacheGeneration === generationAtStart) injectResultCache.set(cacheKey, only.text, failureRecord)
             return only.text
           }
           const composed = compose(result.hits)
@@ -1464,9 +1564,10 @@ export function apply(ctx: Context, config: ConfigType): void {
             ...(composed.dropped.length === 0 ? {} : { dropped: composed.dropped }),
             ...(composed.pinnedItems.length > 0 && composed.items.length === 0 ? { pinnedOnly: true } : {}),
             ...(top1Score === undefined ? {} : { top1Score }),
+            state: injectionState(result.state, result.hits.length, composed.dropped.length),
           }
           writeRecord(successRecord)
-          injectResultCache.set(cacheKey, composed.text, successRecord)
+          if (cacheGeneration === generationAtStart) injectResultCache.set(cacheKey, composed.text, successRecord)
           if (composed.text !== '') {
             logger.info(
               '注入 %d 条记忆（其中常驻 %d 条，%d ms，%d 字符）',
@@ -1542,13 +1643,16 @@ export function apply(ctx: Context, config: ConfigType): void {
 
       logger.info(
         '自动召回注入已开：超时 %d ms，最多 %d 条 / %d 字符，记录 %s',
-        inject.timeoutMs,
-        inject.maxItems,
-        inject.maxChars,
+        inject.timeoutMs.get(),
+        inject.maxItems.get(),
+        inject.maxChars.get(),
         injectLogPath,
       )
 
       return () => {
+        forgetOnCreated()
+        forgetOnDisposed()
+        disposeInvalidator()
         remember()
         dispose()
       }

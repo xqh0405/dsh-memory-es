@@ -144,8 +144,13 @@ export interface EsClientConfig {
   caCertPath?: string
   /** 单次请求超时（毫秒） */
   requestTimeoutMs?: number
-  username: string
-  password: string
+  username?: string
+  password?: string
+  /**
+   * 阶段 53.2：动态凭据解析。每次请求调用一次（凭据轮换后下一次请求即生效）；
+   * 提供时优先于静态 username/password。返回值缺用户名/密码时按「凭据未配置」拒绝。
+   */
+  resolveAuth?: () => Promise<{ username?: string; password?: string } | undefined>
 }
 
 /** 写入类请求的公共选项 */
@@ -411,8 +416,8 @@ export function createEsClient(config: EsClientConfig): EsClient {
       kind: 'config',
     })
   }
-  if (!config.username || !config.password) {
-    throw new EsError('identity 用户名或密码为空：拒绝建立 ES 客户端', { kind: 'config' })
+  if (config.resolveAuth === undefined && (!config.username || !config.password)) {
+    throw new EsError('identity 用户名或密码为空：拒绝建立 ES 客户端（或配置 identity.*Ref 凭据引用）', { kind: 'config' })
   }
   const timeoutMs = config.requestTimeoutMs ?? DEFAULT_TIMEOUT_MS
   if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
@@ -440,7 +445,19 @@ export function createEsClient(config: EsClientConfig): EsClient {
     }
   }
 
-  const authHeader = `Basic ${Buffer.from(`${config.username}:${config.password}`, 'utf8').toString('base64')}`
+  const buildAuthHeader = (username: string, password: string): string =>
+    `Basic ${Buffer.from(`${username}:${password}`, 'utf8').toString('base64')}`
+  const staticAuthHeader =
+    config.username && config.password ? buildAuthHeader(config.username, config.password) : ''
+  /** 阶段 53.2：每次请求现解析凭据（有 resolveAuth 时）；没配置时抛 config 错，不静默匿名 */
+  const resolveAuthHeader = async (): Promise<string> => {
+    if (config.resolveAuth === undefined) return staticAuthHeader
+    const auth = await config.resolveAuth()
+    if (auth === undefined || !auth.username || !auth.password) {
+      throw new EsError('ES 凭据未配置或解析为空（检查 identity.*Ref 与凭据存储）', { kind: 'config' })
+    }
+    return buildAuthHeader(auth.username, auth.password)
+  }
   const transport = baseUrl.protocol === 'https:' ? httpsRequest : httpRequest
 
   /**
@@ -460,13 +477,15 @@ export function createEsClient(config: EsClientConfig): EsClient {
       : new HttpAgent({ keepAlive: true, keepAliveMsecs: 1_000, maxSockets: 16 })
 
   /** 发一次请求；不做重试与语义解释。`rawBody` 用于 NDJSON（`_msearch`） */
-  function once(
+  async function once(
     method: string,
     path: string,
     payload: unknown,
     signal?: AbortSignal,
     rawBody = false,
   ): Promise<{ status: number; text: string }> {
+    // 凭据解析放在每个请求前：轮换后下一个请求就用新值；解析失败按 config 错直接抛
+    const authorization = await resolveAuthHeader()
     const target = new URL(path, baseUrl)
     const shown = `${method} ${target.pathname}${target.search}`
     const body =
@@ -474,7 +493,7 @@ export function createEsClient(config: EsClientConfig): EsClient {
         ? undefined
         : Buffer.from(rawBody ? String(payload) : JSON.stringify(payload), 'utf8')
     const headers: Record<string, string | number> = {
-      authorization: authHeader,
+      authorization,
       accept: 'application/json',
     }
     if (body) {

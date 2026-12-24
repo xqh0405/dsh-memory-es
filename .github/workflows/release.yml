@@ -72,11 +72,19 @@ jobs:
 
             ### 本次更新
 
+            **0.8.3：检索状态、写入正确性、热配置与原文校验**
+
+            - 检索结果与注入记录新增 `state`（ok/empty/truncated/filtered）；评测脚本支持对照集、K 曲线与 stage 计数，新增删除/取代评测模板
+            - 注入缓存一致性：状态变更、蒸馏、回滚、审核、日记与面板操作后统一失效注入缓存，避免旧文本继续被注入
+            - `memory_update_status` 支持 `expected_status` 条件与结构化冲突回执（outcome/conflict_type/current_revision）、幂等成功；supersede 回填失败返回 partial/not_confirmed
+            - 纯读取型配置字段改 `.volatile()` 热生效；ES 凭据支持 `identity.*Ref` 每次请求现解析（凭据轮换即生效）
+            - 面板路由改走宿主路由级 `auth` 选择器；自动捕获过滤压缩 checkpoint、按 agent 清理状态
+            - 自动捕获/蒸馏支持原文包含校验 `sourceSupport`（off/loose/strict）；新增英文 README
+            - 运行环境基线：dsh ≥ 0.3.0-rc.2（0.3.0-rc.5 实测）、Elasticsearch 8.19.23（IK 中文分词插件）、Node.js 24.22.3+（24.x）或 26.13.1+
+
             **0.8.2 修复：DSH 0.3 面板路由鉴权**
 
-            - 面板路由插件 `inject` 补齐 `connection` 与 `connection.authentication`，修复 DSH 0.3.0-rc.2 下 `/memory-es/api/*` 全部 401（前端提示「会话可能已过期，或 /memory-es/api 路由未注册」）
-            - 回归单测：`panel-handlers` 断言注入依赖
-            - 运行环境基线不变：dsh ≥ 0.3.0-rc.2、Node.js 24.22.3+（24.x）或 26.13.1+
+            - 面板路由插件 `inject` 补齐 `connection` 与 `connection.authentication`，修复 DSH 0.3.0-rc.2 下 `/memory-es/api/*` 全部 401
 
             **DSH 0.3 适配（0.8.1 起）**
 

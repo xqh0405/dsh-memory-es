@@ -28,7 +28,7 @@ function turnEvents(turn: number, userText = '帮我看下这个 502，我怀疑
     ev('user/message', { turn, step: 1, message: { role: 'user', content: [{ type: 'text', text: userText }] } }),
     ev('tool/call', { turn, step: 1 }),
     ev('tool/result', { turn, step: 1 }),
-    ev('assistant/message', { turn, step: 1, message: { role: 'assistant', content: '根因是 upstream 的 read timeout 配成了 5s' } }),
+    ev('assistant/message', { turn, step: 1, message: { role: 'assistant', content: '根因是 upstream 的 read timeout 配成了 5s；约定 nginx 侧统一 30s' } }),
     ev('turn/end', { turn, reason: 'stop' }),
   ]
 }
@@ -91,6 +91,42 @@ describe('buildTurnTranscript', () => {
     const events = [ev('turn/start', { turn: 1 }), ev('assistant/message', { turn: 1, step: 1, message: { role: 'assistant', content: '好的' } })]
     const got = buildTurnTranscript(events, 1, 10_000)
     assert.equal(got.hasUserText, false)
+  })
+
+  test('阶段 52.2：压缩 checkpoint（source.kind=compact-checkpoint）不进 transcript，也不算用户发言', () => {
+    const checkpoint = {
+      role: 'user',
+      source: { kind: 'compact-checkpoint', compactionId: 'c1' },
+      content: [{
+        type: 'text',
+        text: '<compacted-summary>之前聊了很多</compacted-summary><recent-messages>被引用的旧对话</recent-messages>',
+      }],
+    }
+    const events = [
+      ev('turn/start', { turn: 1 }),
+      ev('user/message', { turn: 1, step: 1, message: checkpoint }),
+      ev('user/message', { turn: 1, step: 1, message: { role: 'user', source: { kind: 'human' }, content: '真正的问题' } }),
+    ]
+    const got = buildTurnTranscript(events, 1, 10_000)
+    assert.doesNotMatch(got.text, /compacted-summary|recent-messages|之前聊了很多/, '压缩 checkpoint 不能当用户发言')
+    assert.match(got.text, /真正的问题/)
+    assert.equal(got.hasUserText, true)
+
+    // 只有 checkpoint 的回合：没有任何用户发言，不该触发自动捕获
+    const onlyCheckpoint = [ev('turn/start', { turn: 2 }), ev('user/message', { turn: 2, step: 1, message: checkpoint })]
+    const only = buildTurnTranscript(onlyCheckpoint, 2, 10_000)
+    assert.equal(only.hasUserText, false, 'checkpoint 不能把 hasUserText 置真')
+    assert.equal(only.text, '')
+
+    // 真实 DSH 0.3 事件是裸 UserMessage（source 直接在 data 上），也要能识别
+    const bare = [
+      ev('turn/start', { turn: 3 }),
+      ev('user/message', { ...checkpoint, turn: 3 }),
+      ev('assistant/message', { turn: 3, step: 1, message: { role: 'assistant', content: '好的' } }),
+    ]
+    const bareGot = buildTurnTranscript(bare, 3, 10_000)
+    assert.equal(bareGot.hasUserText, false)
+    assert.doesNotMatch(bareGot.text, /compacted-summary/)
   })
 })
 
@@ -249,6 +285,42 @@ describe('createAutoCapture', () => {
     assert.equal(clock.pending(), 0)
     await clock.advance(10_000)
     assert.equal(saved.length, 0)
+  })
+
+  test('阶段 55：事实含原文没有的关键值 → 丢弃并记日志；sourceSupport=off 时放行', async () => {
+    const make = async (sourceSupport: AutoCaptureConfig['sourceSupport']) => {
+      const clock = makeClock()
+      const saved: string[] = []
+      const logs: Array<Record<string, unknown>> = []
+      const capture = createAutoCapture({
+        config: { ...CFG, sourceSupport },
+        extract: async () => ['根因是 upstream 的 read timeout 配成了 999ms', '约定：nginx 侧统一 30s'],
+        save: async (fact) => {
+          saved.push(fact)
+          return true
+        },
+        log: (e) => logs.push(e),
+        now: clock.now,
+        setTimeoutFn: clock.setTimeoutFn,
+        clearTimeoutFn: clock.clearTimeoutFn,
+      })
+      capture.onTurnStopping({ agent: agentOf(turnEvents(1)), turn: 1 })
+      await clock.advance(1000)
+      return { saved, logs }
+    }
+
+    const loose = await make('loose')
+    assert.deepEqual(loose.saved, ['约定：nginx 侧统一 30s'], '999ms 不在原文，应被丢弃')
+    const rejectLog = loose.logs.find((l) => l.event === 'auto_capture_reject_unsupported')
+    assert.ok(
+      rejectLog !== undefined && rejectLog.missing_count === 1 && Number(rejectLog.fact_chars) > 0,
+      '拒绝要记日志（数量/长度）',
+    )
+    assert.equal(JSON.stringify(loose.logs).includes('999ms'), false, '拒绝日志绝不能带出事实/缺失值原文')
+    assert.equal(JSON.stringify(loose.logs).includes('根因是 upstream'), false, '拒绝日志绝不能带出事实正文')
+
+    const off = await make('off')
+    assert.equal(off.saved.length, 2, 'off 关闭校验后照旧全存')
   })
 })
 

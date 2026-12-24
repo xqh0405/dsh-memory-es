@@ -390,6 +390,15 @@ export const HIT_UPDATE_SCRIPT =
 
 /** `note` 用固定枚举而不是可选字段：空对象/缺字段会被模型误判成“没有记忆” */
 export type SearchNote = 'ok' | 'no_match' | 'low_confidence'
+/** 阶段 55：结果状态（只给状态，进正文会变成每轮噪声） */
+export type SearchState = 'ok' | 'empty' | 'truncated' | 'filtered'
+
+function resultState(hits: number, limit: number, filtered: boolean, degraded: boolean): SearchState {
+  if (hits === 0) return 'empty'
+  if (hits >= limit) return 'truncated'
+  if (filtered || degraded) return 'filtered'
+  return 'ok'
+}
 
 export interface SearchResult {
   hits: Projected[]
@@ -414,6 +423,15 @@ export interface SearchResult {
    * 否则 R@5 这类指标会把「还有更多」当成「只有这些」。
    */
   truncated: boolean
+  /**
+   * 阶段 55：一眼看清结果完整性，只给状态不进正文：
+   *  · empty = 没有结果（no_match / 拒答）
+   *  · truncated = 有结果且用满 limit（可能还有更多没返回）
+   *  · filtered = 有结果但本次被收窄条件或降级（团队库不可读/仅关键词）限定了范围
+   *  · ok = 有结果且完整
+   * 同时命中多个时优先级：empty > truncated > filtered > ok。
+   */
+  state: SearchState
   /**
    * 阶段 13：传了 as_of 时回显生效的时间点（ISO）；没传则缺省。
    *
@@ -816,6 +834,7 @@ export async function searchMemories(deps: SearchDeps, input: SearchInput): Prom
       degraded,
       filtered,
       truncated: false,
+      state: 'empty',
       ...(asOf === undefined ? {} : { as_of: asOf.toISOString() }),
       text: '没有找到相关记忆。',
     }
@@ -887,6 +906,7 @@ export async function searchMemories(deps: SearchDeps, input: SearchInput): Prom
       degraded,
       filtered,
       truncated: false,
+      state: 'empty',
       ...(asOf === undefined ? {} : { as_of: asOf.toISOString() }),
       text: '没有找到足够相关的记忆（候选区分度不足，已按配置拒答）。可以换个说法、加 domain / memory_type 收窄再试。',
     }
@@ -994,6 +1014,7 @@ export async function searchMemories(deps: SearchDeps, input: SearchInput): Prom
       degraded,
       filtered,
       truncated: hits.length >= limit,
+      state: resultState(hits.length, limit, filtered, degraded),
       ...(asOf === undefined ? {} : { as_of: asOf.toISOString() }),
       text: `${LOW_CONFIDENCE_HINT}\n${renderText(hits)}${degradedHint}${explainText}`,
     }
@@ -1015,6 +1036,7 @@ export async function searchMemories(deps: SearchDeps, input: SearchInput): Prom
     degraded,
     filtered,
     truncated: hits.length >= limit,
+    state: resultState(hits.length, limit, filtered, degraded),
     ...(asOf === undefined ? {} : { as_of: asOf.toISOString() }),
     text: `${renderText(hits)}${degradedHint}${explainText}`,
   }
@@ -1172,6 +1194,7 @@ export function defineSearchTool(deps: SearchDeps) {
           degraded: { type: 'boolean', required: true },
           filtered: { type: 'boolean', required: true },
           truncated: { type: 'boolean', required: true },
+          state: { type: 'string', enum: ['ok', 'empty', 'truncated', 'filtered'], required: true },
           text: { type: 'string', required: true },
         },
       },

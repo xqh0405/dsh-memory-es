@@ -23,6 +23,7 @@ import { personalIndexFor } from './common.ts'
 import type { MemoryStoreDeps } from './common.ts'
 import { EsError } from '../es/http.ts'
 import type { EsClient } from '../es/http.ts'
+import type { SourceSupportMode } from './sourceSupport.ts'
 
 export interface DistillRunnerDeps extends MemoryStoreDeps {
   /** 宿主模型服务（可能不存在：可选注入） */
@@ -43,6 +44,10 @@ export interface DistillRunnerDeps extends MemoryStoreDeps {
    */
   localChat?: LocalChat | null
   log?: (event: Record<string, unknown>) => void
+  /** 阶段 51：蒸馏改写成功后透传给 `distillMemory`，清注入缓存 */
+  onDistilled?: () => void
+  /** 阶段 55：透传给 `distillMemory` 的原文包含校验宽松度 */
+  sourceSupport?: SourceSupportMode
 }
 
 /** 蒸馏的系统提示词：强调"信息优先"，避免模型写成空泛摘要 */

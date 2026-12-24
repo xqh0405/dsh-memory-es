@@ -31,6 +31,7 @@ import { createEsClient } from '../src/es/http.ts'
 import { DEFAULT_RANKING } from '../src/fragment.ts'
 import { searchMemories, type SearchDeps } from '../src/memory/search.ts'
 import { DEFAULT_CONFIG_PATH, parsePluginConfig } from './lib/plugin-config.ts'
+import { parseLimits, recallAt, reciprocalRank, stageOf, type StageCounters } from './lib/eval-cjk.ts'
 
 const HERE = fileURLToPath(new URL('.', import.meta.url))
 const ROOT = resolve(HERE, '..')
@@ -41,6 +42,8 @@ interface GoldRow {
   gold_ids: string[]
   tags: string[]
   source?: string
+  /** 阶段 56：对照组类型（none / filler / counterfactual）；缺省 = 普通样本 */
+  control?: string
 }
 
 const TAGS = ['专名', '缩写', '时间', '弃答'] as const
@@ -51,13 +54,26 @@ function parseArgs(argv: string[]) {
     gold: join(ROOT, 'tests/eval/cjk-goldset.jsonl'),
     config: DEFAULT_CONFIG_PATH,
     limit: 5,
+    limits: [] as number[],
+    controls: '',
     json: '',
   }
   for (let i = 2; i < argv.length; i += 1) {
     const a = argv[i]
     if (a === '--gold') opts.gold = resolve(argv[++i])
     else if (a === '--config') opts.config = resolve(argv[++i])
-    else if (a === '--limit') opts.limit = Number(argv[++i])
+    else if (a === '--limit') {
+      const raw = argv[++i]
+      if (raw.includes(',')) {
+        opts.limits = parseLimits(raw)
+      } else {
+        opts.limit = Number(raw)
+      }
+    }
+    else if (a === '--limits') {
+      opts.limits = parseLimits(argv[++i])
+    }
+    else if (a === '--controls') opts.controls = resolve(argv[++i])
     else if (a === '--json') opts.json = resolve(argv[++i])
     else throw new Error(`未知参数：${a}`)
   }
@@ -88,6 +104,12 @@ interface ModeResult {
   /** 每条 query 的端到端检索耗时（ms）；对外报 p50/p95 用，不参与准确率 */
   latencies: number[]
   byTag: Record<string, { total: number; r5: number }>
+  /** 阶段 56：stage 计数（admission / ranking / packing） */
+  stage: StageCounters
+  /** 阶段 56：K 曲线（传入 --limit/--limits 多值时输出） */
+  curve: Array<{ k: number; total: number; hits: number }>
+  /** 阶段 56：对照组误命中统计（与主集分开跑，不混入主集分母） */
+  controls: Record<string, { total: number; falsePositive: number }>
 }
 
 /** 关键句的机器近似：正文第一句（中文标点切）。人工标注更准，但 200 条的成本不划算。 */
@@ -97,21 +119,11 @@ function firstSentence(text: string): string {
   return hit === null ? trimmed.slice(0, 30) : hit[0]
 }
 
-function bestRank(hits: ReadonlyArray<{ memory_id: string }>, goldIds: readonly string[]): number {
-  let best = 0
-  for (let i = 0; i < hits.length; i += 1) {
-    if (goldIds.includes(hits[i]!.memory_id)) {
-      best = i + 1
-      break
-    }
-  }
-  return best
-}
-
 async function runMode(
   deps: SearchDeps,
   rows: readonly GoldRow[],
   limit: number,
+  curveLimits: readonly number[],
   mode: string,
   contentExact: Map<string, string>,
 ): Promise<ModeResult> {
@@ -128,23 +140,40 @@ async function runMode(
     resolvable: 0,
     latencies: [],
     byTag: Object.fromEntries(TAGS.map((t) => [t, { total: 0, r5: 0 }])),
+    stage: { admission: 0, ranking: 0, packing: 0 },
+    curve: curveLimits.map((k) => ({ k, total: 0, hits: 0 })),
+    controls: {},
   }
 
+  const searchLimit = Math.max(limit, ...curveLimits)
   for (const row of rows) {
     const startedAt = performance.now()
-    const res = await searchMemories(deps, { query: row.query, scope: 'both', limit })
+    const res = await searchMemories(deps, { query: row.query, scope: 'both', limit: searchLimit })
     result.latencies.push(performance.now() - startedAt)
+    // 主指标（R@5/MRR/截断）只看前 limit 条；多取的部分仅用于 K 曲线
+    const primaryHits = res.hits.slice(0, limit)
     const unanswerable = row.gold_ids.length === 0
     if (unanswerable) {
       // 弃答档：返回任何命中都算「误命中」
-      if (res.hits.length > 0) result.falsePositive += 1
+      const fp = res.hits.length > 0
+      if (fp) result.falsePositive += 1
+      const stageState = res.hits.length === 0 ? 'empty' : res.hits.length >= limit ? 'truncated' : 'ok'
+      const stage = stageOf({ state: stageState, hits: primaryHits }, false, false)
+      if (stage !== null) result.stage[stage] += 1
       continue
     }
     result.answerable += 1
-    const rank = bestRank(res.hits, row.gold_ids)
-    const hit = rank > 0 && rank <= limit
+    const hit = recallAt(primaryHits, row.gold_ids, limit)
+    const rr = reciprocalRank(primaryHits, row.gold_ids)
     if (hit) result.r5 += 1
-    if (rank > 0) result.mrr += 1 / rank
+    result.mrr += rr
+    for (const point of result.curve) {
+      point.total += 1
+      if (recallAt(res.hits, row.gold_ids, point.k)) point.hits += 1
+    }
+    const stageState = res.hits.length === 0 ? 'empty' : res.hits.length >= limit ? 'truncated' : 'ok'
+    const stage = stageOf({ state: stageState, hits: primaryHits }, hit, true)
+    if (stage !== null) result.stage[stage] += 1
 
     for (const tag of row.tags) {
       const bucket = result.byTag[tag]
@@ -156,7 +185,7 @@ async function runMode(
     // 逐字率：命中的 gold 条目，其返回正文必须逐字来自 content_exact
     if (hit) {
       result.verbatimTotal += 1
-      const returned = res.hits.find((h) => row.gold_ids.includes(h.memory_id))
+      const returned = primaryHits.find((h) => row.gold_ids.includes(h.memory_id))
       const exact = returned === undefined ? undefined : contentExact.get(returned.memory_id)
       if (returned !== undefined && exact !== undefined) {
         const body = returned.content.endsWith('…') ? returned.content.slice(0, -1) : returned.content
@@ -169,6 +198,23 @@ async function runMode(
     }
   }
   return result
+}
+
+/** 阶段 56：对照组单独跑（不并入主集，避免污染弃答误命中分母） */
+async function runControls(
+  deps: SearchDeps,
+  rows: readonly GoldRow[],
+  limit: number,
+): Promise<Record<string, { total: number; falsePositive: number }>> {
+  const out: Record<string, { total: number; falsePositive: number }> = {}
+  for (const row of rows) {
+    const res = await searchMemories(deps, { query: row.query, scope: 'both', limit })
+    const kind = row.control ?? 'none'
+    const bucket = (out[kind] ??= { total: 0, falsePositive: 0 })
+    bucket.total += 1
+    if (res.hits.length > 0) bucket.falsePositive += 1
+  }
+  return out
 }
 
 /** 最近秩百分位：样本少时也不插值，报的是「真实出现过的耗时」 */
@@ -205,6 +251,8 @@ async function main() {
   const opts = parseArgs(process.argv)
   const cfg = parsePluginConfig(opts.config)
   const rows = loadGold(opts.gold)
+  const controlRows = opts.controls === '' ? [] : loadGold(opts.controls)
+  const evalRows = rows
   const reader = createEsClient({
     url: cfg.esUrl,
     caCertPath: cfg.caCertPath,
@@ -225,7 +273,7 @@ async function main() {
     retrieval: { topK: 20, rrfK: 60, limit: 8 },
     ranking: { ...DEFAULT_RANKING },
   }
-  const allGoldIds = [...new Set(rows.flatMap((r) => r.gold_ids))]
+  const allGoldIds = [...new Set(evalRows.flatMap((r) => r.gold_ids))]
   const contentExact = await fetchContentExact(baseDeps, allGoldIds)
 
   const modes = [
@@ -234,10 +282,15 @@ async function main() {
   ]
   const results: ModeResult[] = []
   for (const mode of modes) {
-    results.push(await runMode(mode.deps, rows, opts.limit, mode.name, contentExact))
+    const result = await runMode(mode.deps, evalRows, opts.limit, opts.limits, mode.name, contentExact)
+    if (controlRows.length > 0) result.controls = await runControls(mode.deps, controlRows, opts.limit)
+    results.push(result)
   }
 
   console.log(`gold-set：${opts.gold}（${rows.length} 条；可答 ${rows.filter((r) => r.gold_ids.length > 0).length}、弃答 ${rows.filter((r) => r.gold_ids.length === 0).length}）`)
+  if (controlRows.length > 0) {
+    console.log(`control 组：${opts.controls}（${controlRows.length} 条；只应全部不命中）`)
+  }
   console.log(`配置：${opts.config}  索引：${cfg.personalPrefix}${cfg.userId} + ${cfg.teamIndex}\n`)
   const header = ['模式', 'R@5', 'MRR', '专名R@5', '缩写R@5', '时间R@5', '弃答误命中', '逐字率', '保地基', '证据链', 'p50ms', 'p95ms']
   const lines = results.map((r) => [
@@ -260,9 +313,26 @@ async function main() {
   console.log(widths.map((w) => '─'.repeat(w)).join('  '))
   for (const line of lines) console.log(line.map((c, i) => pad(c ?? '', widths[i]!)).join('  '))
 
+  // 阶段 56：stage 计数与 K 曲线（只做趋势，不设门禁）
+  for (const r of results) {
+    console.log(`\nstage（${r.mode}）：admission=${r.stage.admission} ranking=${r.stage.ranking} packing=${r.stage.packing}`)
+    if (r.curve.length > 0) {
+      console.log(`K 曲线（${r.mode}）：${r.curve.map((p) => `R@${p.k}=${pct(p.hits, p.total)}`).join('  ')}`)
+    }
+    const controls = Object.entries(r.controls)
+    if (controls.length > 0) {
+      console.log(`对照组（${r.mode}）：${controls.map(([name, b]) => `${name} 误命中=${b.falsePositive}/${b.total}`).join('  ')}`)
+    }
+  }
+
   if (opts.json !== '') {
     // 落盘时把逐条耗时一起带上：README 的 p50/p95 要能被别人按同一份数据复算
-    writeFileSync(opts.json, `${JSON.stringify({ gold: opts.gold, results }, null, 2)}\n`, 'utf8')
+    writeFileSync(opts.json, `${JSON.stringify({
+      gold: opts.gold,
+      controls: opts.controls === '' ? undefined : opts.controls,
+      sampleDate: new Date().toISOString().slice(0, 10),
+      results,
+    }, null, 2)}\n`, 'utf8')
     console.log(`\n已写入：${opts.json}`)
   }
 }

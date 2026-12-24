@@ -50,6 +50,8 @@ export interface ReviewDeps {
   writeMode?: WriteMode
   now?: () => Date
   log?: (event: Record<string, unknown>) => void
+  /** 阶段 51：采纳/驳回把条目移入或移出检索后通知注入缓存失效 */
+  onReviewed?: () => void
 }
 
 export type AuditResult = 'ok' | 'personal_only' | 'failed' | 'skipped'
@@ -176,6 +178,7 @@ async function transition(
     },
     { refresh: 'wait_for' },
   )
+  deps.onReviewed?.()
 
   const audit = await writeAudit(deps, {
     event,

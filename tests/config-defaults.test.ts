@@ -15,20 +15,20 @@ describe('配置默认值', () => {
     assert.equal(cfg.recallInject.enabled, false, '自动注入是行为变更，必须显式打开')
     // 2026-11-06 实测 163 次 assemble，预热命中率 1.8%；
     // 且共享 in-flight 会让 assemble 继承预热的 timeoutMs，绕过 500ms 硬超时。
-    assert.equal(cfg.recallInject.prewarm.enabled, false, '预热默认关：实测无效且有超时副作用')
+    assert.equal(cfg.recallInject.prewarm.enabled.get(), false, '预热默认关：实测无效且有超时副作用')
   })
 
   // 2026-11-11 审查 #33：原标题写「默认关，预算默认 600」，与断言（true / 800）**相反**。
   // 断言是对的（2026-11-09 用户决定打开 + 上调 800），是标题忘了跟着改 —— 改标题，不改断言。
   test('阶段 32：pinned 段默认**开**、预算默认 **800** 字符（2026-11-09 调整过）', () => {
     const cfg = Config({} as never).recallInject
-    assert.equal(cfg.pinnedEnabled, true, '2026-11-09 用户决定默认打开（32 已对照过，33 已下沉规则）')
-    assert.equal(cfg.pinnedMaxChars, 800, '2026-11-09 上调到 800：成员下沉的规则条数比预估多')
+    assert.equal(cfg.pinnedEnabled.get(), true, '2026-11-09 用户决定默认打开（32 已对照过，33 已下沉规则）')
+    assert.equal(cfg.pinnedMaxChars.get(), 800, '2026-11-09 上调到 800：成员下沉的规则条数比预估多')
   })
 
   test('prewarm 的护栏仍在（关掉不等于删掉）', () => {
     const prewarm = Config({} as never).recallInject.prewarm
-    assert.equal(prewarm.timeoutMs, 2_000)
+    assert.equal(prewarm.timeoutMs.get(), 2_000)
     assert.equal(prewarm.cacheTtlMs, 30_000)
     assert.equal(prewarm.maxEntries, 64)
   })

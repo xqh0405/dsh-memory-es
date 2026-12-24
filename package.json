@@ -1,6 +1,6 @@
 {
   "name": "dsh-memory-es",
-  "version": "0.8.2",
+  "version": "0.8.3",
   "description": "DSH 记忆插件：Elasticsearch 双层记忆库（团队知识 + 个人记忆）",
   "keywords": [
     "dsh",
@@ -57,6 +57,7 @@
   },
   "peerDependencies": {
     "@deepseek-ai/cordis": "*",
+    "@deepseek-ai/cosmokit": "*",
     "@deepseek-ai/dsh-system-prompt": "*",
     "@deepseek-ai/dsh-tools": "*",
     "@deepseek-ai/schemastery": "*"
@@ -79,6 +80,7 @@
     "eval:cjk": "node scripts/eval-cjk-goldset.ts",
     "eval:write-cost": "node scripts/measure-write-cost.ts",
     "eval:longmemeval": "node scripts/eval-longmemeval.ts",
+    "eval:forget": "node scripts/eval-forget.ts",
     "check:contracts": "node scripts/check-contracts.ts",
     "check:visibility": "node scripts/check-visibility.ts",
     "tune": "node scripts/tune.ts",

@@ -272,31 +272,34 @@ test('coerceFieldValue：布尔/数字/字符串各归各位', () => {
   assert.notEqual(coerceFieldValue({ type: 'boolean', value: 'true' }), 'true')
 })
 
-// ── 鉴权闸：面板路由必须复用 dsh 的 connection.admit（2026-10-26 修的真漏洞）──
-test('admitRequest：未登录返回 401，可信来源放行', () => {
-  const { admitRequest } = panel
-  const denied = { get: (name) => (name === 'connection' ? { admit: () => ({ rejection: 401 }) } : undefined) }
-  assert.equal(admitRequest(denied, {}), 401)
-
-  const forbidden = { get: () => ({ admit: () => ({ rejection: 403 }) }) }
-  assert.equal(admitRequest(forbidden, {}), 403)
-
-  const allowed = { get: () => ({ admit: () => ({ peer: { id: 'p1' } }) }) }
-  assert.equal(admitRequest(allowed, {}), null)
+// ── 阶段 52.1：鉴权改走路由级 auth 选择器（宿主在进入 handler 前完成授权）──
+test('memoryEsRouteAuth：只有精确素材路径 + GET 匿名，其余一律 required', () => {
+  const { memoryEsRouteAuth } = panel
+  const at = (path) => new URL(`http://localhost${path}`)
+  assert.equal(memoryEsRouteAuth({ url: at('/memory-es/api/skin-asset'), method: 'GET' }), 'anonymous')
+  assert.equal(memoryEsRouteAuth({ url: at('/memory-es/api/skin-asset?file=a.png'), method: 'GET' }), 'anonymous')
+  assert.equal(memoryEsRouteAuth({ url: at('/memory-es/api/overview'), method: 'GET' }), 'required')
+  assert.equal(memoryEsRouteAuth({ url: at('/memory-es/api/memories?x=/skin-asset'), method: 'GET' }), 'required')
+  assert.equal(memoryEsRouteAuth({ url: at('/memory-es/api/skin-asset/../../memories'), method: 'GET' }), 'required')
+  assert.equal(memoryEsRouteAuth({ url: at('/memory-es/api/skin-asset'), method: 'POST' }), 'required')
+  assert.equal(memoryEsRouteAuth({ url: at('/memory-es/api/skin-asset'), method: 'DELETE' }), 'required')
+  assert.equal(memoryEsRouteAuth({}), 'required', '拿不到请求信息时失败关闭')
+  assert.equal(memoryEsRouteAuth(null), 'required')
 })
 
-test('admitRequest：没有 connection 服务时失败关闭（503），不能放行', () => {
-  const { admitRequest } = panel
-  assert.equal(admitRequest({ get: () => undefined }, {}), 503)
-  assert.equal(admitRequest({}, {}), 503)
-  // admit 自己抛错也不能当成放行
-  const broken = { get: () => ({ admit: () => { throw new Error('boom') } }) }
-  assert.equal(admitRequest(broken, {}), 401)
-})
-
-test('面板依赖注入必须包含 connection 与 connection.authentication（DSH 0.3）', () => {
-  assert.ok(panel.inject.includes('connection'), '缺少 connection 注入会取不到鉴权服务')
-  assert.ok(panel.inject.includes('connection.authentication'), 'DSH 0.3 调 connection.admit 时需要子服务注入，否则会抛 without inject')
+test('apply：路由注册带 auth 选择器；inject 不再依赖 connection 服务键', () => {
+  let route
+  const ctx = {
+    effect: (fn) => fn(),
+    webServer: { register: (r) => { route = r; return () => {} } },
+    get: () => undefined,
+  }
+  panel.apply(ctx)
+  assert.equal(route.kind, 'prefix')
+  assert.equal(typeof route.auth, 'function', '必须在路由上声明 auth 选择器')
+  assert.equal(route.auth({ url: new URL('http://localhost/memory-es/api/skin-asset'), method: 'GET' }), 'anonymous')
+  assert.equal(route.auth({ url: new URL('http://localhost/memory-es/api/overview'), method: 'GET' }), 'required')
+  assert.deepEqual(panel.inject, ['webServer', 'configEditor'], '0.4 关联服务键改名后不再依赖 connection')
 })
 
 // ── 写盘类型：布尔字段绝不能变成字符串（2026-10-26 线上报错复现）──
@@ -1078,6 +1081,80 @@ test('可编辑字段白名单：es.url / caCertPath 必须不可写（凭据外
   for (const needed of ['es.requestTimeoutMs', 'embedding.model', 'persona.seed', 'journal.at', 'traits.days', 'retrieval.abstainOnLowConfidence']) {
     assert.ok(keys.includes(needed), `${needed} 应当仍可编辑`)
   }
+})
+
+test('阶段 53.1：volatile 热字段写回不需要重启，混合/非热字段仍需要', async () => {
+  const { EDITABLE, configWriteNeedsRestart } = await import('../panel/index.js')
+  const hot = new Set(EDITABLE.filter((field) => field.volatile === true).map((field) => field.path.join('.')))
+  for (const key of ['traits.days', 'traits.maxPerDay', 'retrieval.defaultDetail', 'retrieval.maxPerDomain', 'retrieval.abstainOnLowConfidence', 'ranking.utilityWeight', 'prompt.citation', 'defaults.domain', 'distill.timeoutMs']) {
+    assert.ok(hot.has(key), `${key} 应标记为热生效字段`)
+  }
+  assert.equal(configWriteNeedsRestart([{ key: 'traits.days' }, { key: 'prompt.citation' }]), false, '全是热字段 → 不需重启')
+  assert.equal(configWriteNeedsRestart([{ key: 'traits.days' }, { key: 'persona.seed' }]), true, '混入非热字段 → 仍需重启')
+  assert.equal(configWriteNeedsRestart([{ key: 'es.requestTimeoutMs' }]), true, '连接参数仍需重启')
+})
+
+test('阶段 53.2：面板解析凭据引用（每次现解析），错误信息不含明文值', async () => {
+  const { resolveClientConfig } = panel
+  let secret = 'pw-v1'
+  const makeRow = (identityOverride = {}) => ({
+    entry: { id: 'dsh-memory-es' },
+    inherited: {
+      es: { url: 'http://es.example:9200' },
+      identity: { userId: 'xqh', username: 'u1', usernameRef: 'MEM_USER', passwordRef: 'MEM_PASS', teamWrite: true, ...identityOverride },
+    },
+    override: undefined,
+  })
+  let row = makeRow()
+  const service = {
+    resolve: async (ref) => {
+      if (ref === 'MEM_USER') return { value: 'u1' }
+      if (ref === 'MEM_PASS') return { value: secret }
+      return undefined
+    },
+  }
+  const ctx = {
+    get: (name) => (name === 'configEditor' ? { configuration: () => [row] } : name === 'credentials' ? service : undefined),
+  }
+  const first = await resolveClientConfig(ctx)
+  assert.equal(first.ok, true)
+  assert.equal(first.value.auth.username, 'u1')
+  assert.equal(first.value.auth.password, 'pw-v1')
+  secret = 'pw-v2'
+  const second = await resolveClientConfig(ctx)
+  assert.equal(second.value.auth.password, 'pw-v2', '凭据轮换后下一次请求即生效')
+
+  row = makeRow({ passwordRef: 'MISSING_PASS' })
+  const missing = await resolveClientConfig(ctx)
+  assert.equal(missing.ok, false)
+  assert.match(missing.error, /MISSING_PASS/)
+  assert.equal(missing.error.includes('pw-v1') || missing.error.includes('pw-v2'), false, '错误文案不能带出凭据值')
+})
+
+test('阶段 53.2：CLI 身份解析——ref 解析失败不回落明文；单账号/三账号各取所需', async () => {
+  const { resolveCliIdentity } = panel
+  const ctx = {
+    get: (name) => (name === 'credentials' ? {
+      resolve: async (ref) => (ref === 'MEM_PASS' ? { value: 'ref-pw' } : ref === 'READ_PW' ? { value: 'r' } : ref === 'WRITE_PW' ? { value: 'w' } : ref === 'CONS_PW' ? { value: 'c' } : undefined),
+    } : undefined),
+  }
+  const single = await resolveCliIdentity(ctx, {
+    identity: { userId: 'u', username: 'mem-user-u', password: 'old-pw', passwordRef: 'MEM_PASS' },
+  })
+  assert.equal(single.identity.password, 'ref-pw')
+
+  const legacy = await resolveCliIdentity(ctx, {
+    identity: { userId: 'u', readPassword: 'old-r', readPasswordRef: 'READ_PW', writerPasswordRef: 'WRITE_PW', consolidatorPasswordRef: 'CONS_PW' },
+  })
+  assert.deepEqual([legacy.identity.readPassword, legacy.identity.writerPassword, legacy.identity.consolidatorPassword], ['r', 'w', 'c'])
+
+  await assert.rejects(
+    () => resolveCliIdentity(ctx, {
+      identity: { userId: 'u', username: 'mem-user-u', password: 'old-pw', passwordRef: 'MISSING_PASS' },
+    }),
+    (err) => /MISSING_PASS/.test(String(err.message)) && !String(err.message).includes('old-pw'),
+    'ref 未配置要报错，且不能回落明文或泄露明文',
+  )
 })
 
 // ── 表情包预览：宿主从这里把图片读给浏览器，是新增的对外读取面，规则要钉住 ──────
@@ -2210,7 +2287,7 @@ test('isPublicAssetRequest：精确素材路径才免登录', () => {
 })
 
 test('isPublicAssetRequest：查询串里带 /skin-asset 不算（2026-11-28 blocker 回归）', () => {
-  // 修复前这两个都会返回 true → 整段跳过 admitRequest
+  // 修复前这两个都会返回 true → 整段跳过路由鉴权
   assert.equal(isPublicAssetRequest('/memory-es/api/memories?x=/skin-asset', 'GET'), false)
   assert.equal(isPublicAssetRequest('/memory-es/api/overview?x=/skin-asset', 'GET'), false)
   assert.equal(isPublicAssetRequest('/memory-es/api/skin-asset/../../memories?x=/skin-asset', 'GET'), false)

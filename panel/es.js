@@ -71,7 +71,8 @@ function requestOnce(urlString, { method, path, body, auth, ca, signal }) {
 /** 建一个"每个请求现读配置"的只读客户端（配置改了不用重启面板） */
 export function createReadClient(resolveConfig) {
   const call = async (path, options = {}) => {
-    const config = resolveConfig()
+    // 阶段 53.2：配置/凭据解析是异步的（凭据引用每次请求现解析）
+    const config = await resolveConfig()
     if (!config.ok) throw new Error(config.error)
     const { url, caCertPath, auth, timeoutMs } = config.value
     const controller = new AbortController()

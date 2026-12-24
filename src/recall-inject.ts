@@ -457,6 +457,14 @@ export interface InjectRecord {
   /** top1 的向量相似度（向量不可用时缺省）——调 minScore 的依据 */
   top1Score?: number
   /**
+   * 阶段 55：结果状态（只记状态，不改注入正文）：
+   *  · empty = 没有检索结果
+   *  · truncated = 被注入预算挤掉了条目（dropped 非空）
+   *  · filtered = 检索被收窄条件/降级限定（含团队库 ACL 过滤）
+   *  · ok = 有结果且完整
+   */
+  state?: 'ok' | 'empty' | 'truncated' | 'filtered'
+  /**
    * 阶段 20：这次检索的 embed 是否命中了预热缓存。
    * 验收预热收益就看它：`true` 说明 assemble 没等 Ollama。
    */
