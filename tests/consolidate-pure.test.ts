@@ -75,7 +75,7 @@ describe('scanSensitive', () => {
   })
 
   test('干净文本不命中；摘要函数只给类型不给原文', () => {
-    assert.deepEqual(scanSensitive('北单中断开奖要同时写两个字段'), [])
+    assert.deepEqual(scanSensitive('订单中断结算要同时写两个字段'), [])
     const hits = scanSensitive('LTAI5tAbCdEfGhIjKlMn 与 13800138000')
     const summary = summarizeHits(hits)
     assert.equal(summary.includes('LTAI'), false)
@@ -92,10 +92,10 @@ describe('scanSensitive', () => {
   })
 
   test('SSH remote 的 user@host 不判邮箱（2026-12-07 误杀回归）', () => {
-    // 实测两条项目克隆记录因 origin 是 ssh://git@ssh.xqh1314.com:2233 被判 email 而 blocked
+    // 实测两条项目克隆记录因 origin 是 ssh://git@ssh.example.com:2233 被判 email 而 blocked
     const sshCases = [
-      'origin=ssh://git@ssh.xqh1314.com:2233/lottery/demo-project.git',
-      '子模块已从 ssh://git@ssh.xqh1314.com:2233/lottery/lottery-dependencies.git 拉取',
+      'origin=ssh://git@git.example.com/team/demo-project.git',
+      '子模块已从 ssh://git@git.example.com/team/demo-dependencies.git 拉取',
       'remote 用 git@github.com:qxh/dsh-memory-es.git 即可',
     ]
     for (const text of sshCases) {
@@ -110,9 +110,9 @@ describe('scanSensitive', () => {
       '联系 xqh@gmail.com 处理',
       '提交身份 xqh@qq.com',
       // 非 ssh:// 前缀、且不是 git 系账号 → 仍按邮箱拦
-      'root@ssh.xqh1314.com:2233 是面板入口',
+      'root@ssh.example.com:2233 是面板入口',
       // git 账号但后面不是冒号（不是 scp 语法）→ 仍按邮箱拦，宁可多报
-      'git@ssh.xqh1314.com 这个账号要禁用',
+      'git@ssh.example.com 这个账号要禁用',
     ]
     for (const text of emailCases) {
       assert.equal(
@@ -141,23 +141,23 @@ describe('stripPersonalContext', () => {
 
 describe('topicKey', () => {
   test('同 domain 且前 60 字相同 → 同 key；不同 domain → 不同 key', () => {
-    const head = '北单中断开奖要同时写 win_price 与 win_price_practical，否则按 practical 统计的中奖会是 0，'
+    const head = '订单中断结算要同时写 sample_amount 与 sample_amount_practical，否则按 practical 统计的结果会是 0，'
     const a = topicKey('demo-project', `${head}这条在 2026 年踩过`)
     assert.equal(a, topicKey('demo-project', `${head}这条在 2027 年也会踩`), '前 60 字相同 → 同 key')
-    assert.notEqual(a, topicKey('backup-server', `${head}这条在 2026 年踩过`), 'domain 不同 → key 不同')
+    assert.notEqual(a, topicKey('example-service', `${head}这条在 2026 年踩过`), 'domain 不同 → key 不同')
   })
 
   test('短文本（≤60 字）逐字敏感：差一个字就不同 key——规则版的取舍，别当 bug', () => {
     assert.notEqual(
-      topicKey('d', '北单中断开奖要同时写两个字段'),
-      topicKey('d', '北单中断开奖要同时写两个字段。'),
+      topicKey('d', '订单中断结算要同时写两个字段'),
+      topicKey('d', '订单中断结算要同时写两个字段。'),
     )
   })
 
   test('开头不同即不同 key —— 规则版的已知局限，写在这里免得被当成 bug', () => {
     assert.notEqual(
-      topicKey('d', '北单中断开奖同时写两个字段'),
-      topicKey('d', '比赛腰斩时赔率字段要一起写'),
+      topicKey('d', '订单中断结算同时写两个字段'),
+      topicKey('d', '服务中断时金额字段要一起写'),
     )
   })
 })
@@ -235,7 +235,7 @@ describe('decideDedupe（§9.4 三道闸）', () => {
 
 describe('detectContradiction（§9.4 冲突判定）', () => {
   test('反义极性词对 → 判冲突', () => {
-    const result = detectContradiction('必须同时写 win_price 与 win_price_practical', '禁止同时写 win_price 与 win_price_practical')
+    const result = detectContradiction('必须同时写 sample_amount 与 sample_amount_practical', '禁止同时写 sample_amount 与 sample_amount_practical')
     assert.equal(result.contradiction, true)
     assert.deepEqual(result.pair, ['必须', '禁止'])
   })
@@ -392,7 +392,7 @@ describe('normalizeHomePath（团队库里不放别人的家目录）', () => {
   })
 
   test('其他机器的真实路径不动（抹成 ~ 反而丢信息）', () => {
-    assert.equal(normalizeHomePath('/home/docker-data/lottery', 'xqh'), '/home/docker-data/lottery')
+    assert.equal(normalizeHomePath('/home/docker-data/other-project', 'xqh'), '/home/docker-data/other-project')
   })
 
   test('只换整段匹配：/home/user2 不能被误换', () => {
@@ -418,7 +418,7 @@ describe('normalizeHomePath · macOS 家目录', () => {
   })
 
   test('共享目录形态的 /home/<name> 仍保留', () => {
-    assert.equal(normalizeHomePath('/home/docker-data/lottery', 'someuser'), '/home/docker-data/lottery')
+    assert.equal(normalizeHomePath('/home/docker-data/other-project', 'someuser'), '/home/docker-data/other-project')
   })
 })
 

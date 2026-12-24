@@ -22,9 +22,9 @@ import { countByDomain, deleteByDomain, getAdminDoc } from './helpers/es-admin.t
 import { writeGate, esSkipReason, loadEsTestEnv, type EsTestEnv } from './helpers/es-env.ts'
 
 const MARKER_DOMAIN = '__save_it'
-const CONTENT = '集成测试记忆：北单中断开奖要同时写 win_price 与 win_price_practical。'
+const CONTENT = '集成测试记忆：订单中断结算要同时写 sample_amount 与 sample_amount_practical。'
 /** 故意用全角空格 + 多余空白，证明「归一化后哈希相同 → 命中去重」 */
-const CONTENT_RESPELLED = '　集成测试记忆：北单中断开奖要同时写 win_price 与 win_price_practical。　'
+const CONTENT_RESPELLED = '　集成测试记忆：订单中断结算要同时写 sample_amount 与 sample_amount_practical。　'
 
 const env = loadEsTestEnv()
 
@@ -108,7 +108,7 @@ function defineSaveIntegration(e: EsTestEnv): void {
 
     test('BM25 立刻能搜到（refresh=wait_for 生效），且 _source 不回传向量', async (t) => {
       if (!ollamaReady) return t.skip('Ollama 不可达，写入已降级；BM25 用例由下一条单独覆盖')
-      const res = await reader.search(e.personalIndex, bm25Body('中断开奖 win_price', { domain: MARKER_DOMAIN }, 5))
+      const res = await reader.search(e.personalIndex, bm25Body('中断结算 sample_amount', { domain: MARKER_DOMAIN }, 5))
       const hit = res.hits.find((h) => h.id === firstMemoryId)
       assert.ok(hit, 'BM25 应命中刚写入的文档')
       assert.equal('embedding' in hit.source, false)

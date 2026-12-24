@@ -62,7 +62,7 @@ function source(id: string): Record<string, unknown> {
   // a 的正文里带标识符，用来验证「标识符命中」这条理由
   const content =
     id === 'a'
-      ? '北单同步走 lot.bd_write_sync 主表直连，动工前逐位对拍赔率列。'
+      ? '订单同步走 app.order_sync 主表直连，动工前逐位对拍金额列。'
       : `一条与查询相关但没带标识符的事实 ${id}`
   return {
     memory_id: id,
@@ -132,11 +132,11 @@ describe('buildHitReceipts（纯函数）', () => {
   test('标识符命中：正文里真的出现才算（大小写无关）', () => {
     const routes = new Map([['personal:a', { rrf: 0.03 }]])
     const [hit] = buildHitReceipts({
-      hits: [scoped('a', 0.03, { content_exact: '走 LOT.BD_WRITE_SYNC 主表直连' })],
+      hits: [scoped('a', 0.03, { content_exact: '走 APP.ORDER_SYNC 主表直连' })],
       routes,
-      identifiers: ['lot.bd_write_sync', 'other'],
+      identifiers: ['app.order_sync', 'other'],
     })
-    assert.deepEqual(hit?.identifiers, ['lot.bd_write_sync'])
+    assert.deepEqual(hit?.identifiers, ['app.order_sync'])
     assert.ok(hit?.reasons.includes('identifier-match'))
   })
 })
@@ -146,7 +146,7 @@ describe('searchMemories 的 explain', () => {
     const fake = await startSearchFake()
     try {
       const result = await searchMemories(makeDeps(fake), {
-        query: 'lot.bd_write_sync 北单同步',
+        query: 'app.order_sync 订单同步',
         scope: 'personal',
       })
       assert.equal(result.receipts, undefined)
@@ -161,7 +161,7 @@ describe('searchMemories 的 explain', () => {
     const fake = await startSearchFake()
     try {
       const result = await searchMemories(makeDeps(fake), {
-        query: 'lot.bd_write_sync 北单同步',
+        query: 'app.order_sync 订单同步',
         scope: 'personal',
         explain: true,
       })
@@ -187,8 +187,8 @@ describe('searchMemories 的 explain', () => {
     const fake = await startSearchFake()
     try {
       const deps = makeDeps(fake)
-      const off = await searchMemories(deps, { query: 'lot.bd_write_sync 北单同步', scope: 'personal' })
-      const on = await searchMemories(deps, { query: 'lot.bd_write_sync 北单同步', scope: 'personal', explain: true })
+      const off = await searchMemories(deps, { query: 'app.order_sync 订单同步', scope: 'personal' })
+      const on = await searchMemories(deps, { query: 'app.order_sync 订单同步', scope: 'personal', explain: true })
       assert.deepEqual(on.hits, off.hits, 'explain 不能改动任何一条命中（含分数）')
       assert.equal(on.note, off.note)
       assert.equal(on.degraded, off.degraded)
@@ -229,13 +229,13 @@ describe('renderReceipts', () => {
         sourceWeight: 1.2,
         final: 0.0394,
         reasons: ['both-routes', 'ranked-up'],
-        identifiers: ['lot.bd_write_sync'],
+        identifiers: ['app.order_sync'],
       },
     ])
     assert.match(text, /BM25 第1/)
     assert.match(text, /kNN 第2（cos 0\.812）/)
     assert.match(text, /rrf 0\.0328 ×1\.2 → 0\.0394/)
-    assert.match(text, /标识符 lot\.bd_write_sync/)
+    assert.match(text, /标识符 app\.order_sync/)
     assert.match(text, /乘子上调/)
   })
 })
@@ -248,7 +248,7 @@ describe('工具契约：receipts 必须过 DSH 的 output schema 校验', () =>
     try {
       const tool = defineSearchTool(makeDeps(fake))
       const value = (await tool.execute(
-        { query: 'lot.bd_write_sync 北单同步', scope: 'personal', explain: true },
+        { query: 'app.order_sync 订单同步', scope: 'personal', explain: true },
         EXEC,
       )) as Record<string, unknown>
       assert.deepEqual(validateJsonSchemaValue(tool.output.schema, value), [])
@@ -266,7 +266,7 @@ describe('工具契约：receipts 必须过 DSH 的 output schema 校验', () =>
     try {
       const tool = defineSearchTool(makeDeps(fake))
       const value = (await tool.execute(
-        { query: 'lot.bd_write_sync 北单同步', scope: 'personal' },
+        { query: 'app.order_sync 订单同步', scope: 'personal' },
         EXEC,
       )) as Record<string, unknown>
       assert.deepEqual(validateJsonSchemaValue(tool.output.schema, value), [])
@@ -286,7 +286,7 @@ describe('工具契约：receipts 必须过 DSH 的 output schema 校验', () =>
     try {
       const tool = defineSearchTool(makeDeps(fake))
       const value = (await tool.execute(
-        { query: 'lot.bd_write_sync 北单同步', scope: 'personal', as_of: '2026-10-01T00:00:00.000Z' },
+        { query: 'app.order_sync 订单同步', scope: 'personal', as_of: '2026-10-01T00:00:00.000Z' },
         EXEC,
       )) as Record<string, unknown>
       assert.deepEqual(validateJsonSchemaValue(tool.output.schema, value), [])
@@ -301,7 +301,7 @@ describe('工具契约：receipts 必须过 DSH 的 output schema 校验', () =>
 describe('normalizeQueryKey（阶段 11 的簇键）', () => {
   test('去空白标点、大小写折叠：同一问题的不同提法落进同一个桶', () => {
     assert.equal(normalizeQueryKey('Nacos 实例 列表'), normalizeQueryKey('nacos实例列表。'))
-    assert.equal(normalizeQueryKey('  LOT.BD_WRITE_SYNC  '), 'lotbdwritesync')
+    assert.equal(normalizeQueryKey('  APP.ORDER_SYNC  '), 'appordersync')
   })
 
   test('全角转半角（NFKC）', () => {
@@ -328,14 +328,14 @@ describe('检索埋点：hit_ids 与 query_norm', () => {
             },
           } as never,
         }),
-        { query: 'lot.bd_write_sync 北单同步', scope: 'personal' },
+        { query: 'app.order_sync 订单同步', scope: 'personal' },
       )
       // record 是 fire-and-forget，等一个 tick 让它落地
       await new Promise((resolve) => setTimeout(resolve, 0))
       assert.equal(logs.length, 1, '一次检索只记一条埋点')
       assert.equal(logs[0]?.index, 'search_log_xqh')
       assert.deepEqual(logs[0]?.doc.hit_ids, result.hits.map((hit) => hit.memory_id))
-      assert.equal(logs[0]?.doc.query_norm, normalizeQueryKey('lot.bd_write_sync 北单同步'))
+      assert.equal(logs[0]?.doc.query_norm, normalizeQueryKey('app.order_sync 订单同步'))
       assert.equal(logs[0]?.doc.zero_hit, false)
     } finally {
       await fake.close()
@@ -371,7 +371,7 @@ describe('检索埋点：hit_ids 与 query_norm', () => {
 })
 
 describe('阶段 12：detail 分级读取', () => {
-  const LONG = '北单同步要逐位对拍赔率列，动工前先确认五个赔率列的口径。'.repeat(10) // 约 290 字
+  const LONG = '订单同步要逐位对拍金额列，动工前先确认五个金额列的口径。'.repeat(10) // 约 290 字
 
   function startLongFake(): Promise<FakeEs> {
     return startFakeEs((req, res) => {
@@ -404,7 +404,7 @@ describe('阶段 12：detail 分级读取', () => {
   test('summary：正文砍到 120 字并标 has_more（省 token 才是真的省）', async () => {
     const fake = await startLongFake()
     try {
-      const result = await searchMemories(makeDeps(fake), { query: '北单 赔率', scope: 'personal', detail: 'summary' })
+      const result = await searchMemories(makeDeps(fake), { query: '订单 金额', scope: 'personal', detail: 'summary' })
       assert.equal(result.hits[0]?.content.length, 121)
       assert.equal(result.hits[0]?.has_more, true)
     } finally {
@@ -415,7 +415,7 @@ describe('阶段 12：detail 分级读取', () => {
   test('full（缺省）保持旧行为：最多 500 字', async () => {
     const fake = await startLongFake()
     try {
-      const result = await searchMemories(makeDeps(fake), { query: '北单 赔率', scope: 'personal' })
+      const result = await searchMemories(makeDeps(fake), { query: '订单 金额', scope: 'personal' })
       assert.equal(result.hits[0]?.content.length, LONG.length)
       assert.equal(result.hits[0]?.has_more, undefined)
     } finally {

@@ -176,7 +176,7 @@ describe('projectHit / renderText', () => {
     assert.equal(renderText([]), '没有找到相关记忆。')
     const projected: Projected = {
       memory_id: 'm-1',
-      content: '北单中断开奖要同时写两个字段',
+      content: '订单中断结算要同时写两个字段',
       memory_type: 'fact',
       domain: 'demo-project',
       updated_at: '2026-10-25T12:00:00.000Z',
@@ -184,7 +184,7 @@ describe('projectHit / renderText', () => {
       score: 0.03,
     }
     const text = renderText([projected])
-    assert.match(text, /^1\. \[personal·fact·2026-10-25\] 北单中断开奖/)
+    assert.match(text, /^1\. \[personal·fact·2026-10-25\] 订单中断结算/)
   })
 })
 
@@ -458,7 +458,7 @@ describe('spreadActivation（阶段 5.3 扩散激活）', () => {
 })
 
 describe('阶段 12：分级读取（projectHit）', () => {
-  const long = '北单同步要逐位对拍赔率列。'.repeat(40) // 520 字
+  const long = '订单同步要逐位对拍金额列。'.repeat(40) // 520 字
   const hit: Fused = {
     id: 'm1',
     score: 0.9,
@@ -506,7 +506,7 @@ describe('阶段 12：结果多样化（diversifyByDomain）', () => {
   })
 
   test('同一 domain 超配额时跳过，保留不同域', () => {
-    const hits = [of('a', 'lottery'), of('b', 'lottery'), of('c', 'lottery'), of('d', 'huoxin')]
+    const hits = [of('a', 'demo-project'), of('b', 'demo-project'), of('c', 'demo-project'), of('d', 'demo-data')]
     // 每域 2 条 → a、b 保留，c 跳过，d 保留
     assert.deepEqual(diversifyByDomain(hits, 2).map((h) => h.id), ['a', 'b', 'd'])
   })

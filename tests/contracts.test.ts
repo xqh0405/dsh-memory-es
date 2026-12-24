@@ -17,7 +17,7 @@ import {
 } from '../scripts/lib/contracts.ts'
 
 const HITS = [
-  { memory_id: 'a', content: '北单同步要逐位对拍赔率列', memory_type: 'fact' },
+  { memory_id: 'a', content: '订单同步要逐位对拍金额列', memory_type: 'fact' },
   { memory_id: 'b', content: '备用库一律从 GG 取数', memory_type: 'fact' },
 ]
 
@@ -26,7 +26,7 @@ function makeCase(overrides: Partial<ContractCase> = {}): ContractCase {
     id: 'c1',
     severity: 'must',
     kind: 'recall',
-    query: '北单 同步',
+    query: '订单 同步',
     ...overrides,
   }
 }
@@ -76,7 +76,7 @@ describe('evaluateContract', () => {
 
   test('expect_contains / expect_not_contains 走正文拼接', () => {
     assert.equal(
-      evaluateContract(makeCase({ expect_contains: ['赔率', 'GG'] }), { hits: HITS, note: 'ok' }).pass,
+      evaluateContract(makeCase({ expect_contains: ['金额', 'GG'] }), { hits: HITS, note: 'ok' }).pass,
       true,
     )
     const bad = evaluateContract(makeCase({ expect_not_contains: ['GG'] }), { hits: HITS, note: 'ok' })
@@ -125,7 +125,7 @@ describe('evaluateContract', () => {
 
   test('多条失败会一次全列出（不早退，方便一次改完）', () => {
     const outcome = evaluateContract(
-      makeCase({ expect_note: 'no_match', expect_max_hits: 0, expect_not_contains: ['赔率'] }),
+      makeCase({ expect_note: 'no_match', expect_max_hits: 0, expect_not_contains: ['金额'] }),
       { hits: HITS, note: 'ok' },
     )
     assert.equal(outcome.pass, false)

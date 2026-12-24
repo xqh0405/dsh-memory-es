@@ -597,7 +597,7 @@ export async function searchMemories(deps: SearchDeps, input: SearchInput): Prom
   const topK = reranker?.enabled === true
     ? Math.max(deps.retrieval.topK, reranker.candidates)
     : deps.retrieval.topK
-  // 标识符（lot.bd_write_sync / class 名 / 主机名）单独走 content_exact 精确匹配加分；
+  // 标识符（app.order_sync / class 名 / 主机名）单独走 content_exact 精确匹配加分；
   // IK 会把它们切碎，纯 BM25 分数压不住噪声（实测 13.9）。
   const identifiers = extractIdentifiers(query)
   // 先收集查询、不立即发：能一次 `_msearch` 就一次（阶段 20），没有 msearch 才逐条。
@@ -1104,7 +1104,7 @@ export function defineSearchTool(deps: SearchDeps) {
       domain: {
         type: 'array',
         items: { type: 'string' },
-        description: '按业务域收窄（可多选），如 demo-project、backup-server。',
+        description: '按业务域收窄（可多选），如 demo-project、example-service。',
       },
       time_range: {
         type: 'string',

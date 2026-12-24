@@ -134,7 +134,7 @@ describe('searchMemories 编排', () => {
       [TEAM_INDEX]: { bm25: [hit('t1', 5)], knn: [hit('t1', 0.8)] },
     })
     try {
-      const result = await searchMemories(h.deps(), { query: '北单中断开奖' })
+      const result = await searchMemories(h.deps(), { query: '订单中断结算' })
       // 逻辑查询仍是 4 路；HTTP 往返被阶段 20 的 _msearch 合成 1 次
       assert.equal(h.requests.length, 4, 'personal+team × (bm25+knn)')
       assert.equal(h.fake.msearchCalls, 1, '4 路查询必须走一次 _msearch，而不是 4 次 search')
@@ -364,7 +364,7 @@ describe('searchMemories 编排', () => {
       const result = await searchMemories(h.deps(), {
         query: 'q',
         scope: 'team',
-        domain: ['demo-project', 'backup-server'],
+        domain: ['demo-project', 'example-service'],
       })
       assert.equal(result.filtered, true)
       assert.equal(result.state, 'filtered', '有结果但带收窄条件 → state=filtered')
@@ -375,7 +375,7 @@ describe('searchMemories 编排', () => {
       // 按 domain 分层：团队库放行「本域 + general」，否则跨域通用知识永远看不到
       assert.deepEqual(
         body.query.bool.filter.find((item) => 'terms' in item),
-        { terms: { domain: ['demo-project', 'backup-server', 'general'] } },
+        { terms: { domain: ['demo-project', 'example-service', 'general'] } },
       )
     } finally {
       await h.fake.close()
@@ -396,14 +396,14 @@ describe('searchMemories 编排', () => {
           },
           searchLogIndex: 'search_log_xqh',
         }),
-        { query: '北单中断开奖', scope: 'team' },
+        { query: '订单中断结算', scope: 'team' },
       )
       assert.equal(recorded.length, 1, '一次检索记一条')
       assert.equal(recorded[0].index, 'search_log_xqh')
       const doc = recorded[0].doc
       assert.equal(doc.user_id, 'xqh')
       assert.equal(doc.tool, 'search')
-      assert.equal(doc.query, '北单中断开奖')
+      assert.equal(doc.query, '订单中断结算')
       assert.equal(doc.scope, 'team')
       assert.equal(doc.note, 'ok')
       assert.equal(doc.hits, 1)
@@ -454,7 +454,7 @@ describe('searchMemories 编排', () => {
           },
           searchLogIndex: 'search_log_xqh',
         }),
-        { query: '北单中断开奖', scope: 'team' },
+        { query: '订单中断结算', scope: 'team' },
       )
       assert.equal(result.note, 'ok', '埋点挂了检索仍要成功')
       assert.equal(result.hits.length, 1)
@@ -530,7 +530,7 @@ describe('searchMemories 编排', () => {
     const events: Record<string, unknown>[] = []
     try {
       // 不传 scope → 走默认 'both'，这正是 personal-only 用户的日常路径
-      const result = await searchMemories(h.deps({ log: (event) => events.push(event) }), { query: '北单' })
+      const result = await searchMemories(h.deps({ log: (event) => events.push(event) }), { query: '订单' })
 
       assert.equal(result.degraded, true, '团队库被跳过必须标 degraded —— 模型要知道自己看的不是全量')
       // 阶段 38：403 与「向量不可用」是两种降级，正文不能说错原因
@@ -812,7 +812,7 @@ describe('召回质量开关（2026-11-02，默认关）', () => {
     try {
       const result = await searchMemories(
         h.deps({ retrieval: { ...retrieval, abstainOnLowConfidence: true } }),
-        { query: '北单 state 口径', scope: 'personal' },
+        { query: '订单 state 口径', scope: 'personal' },
       )
       assert.equal(result.hits.length, 1)
     } finally {
@@ -1053,7 +1053,7 @@ describe('命中回写：bulk 优先（阶段 20）', () => {
             },
           },
         }),
-        { query: '北单中断开奖' },
+        { query: '订单中断结算' },
       )
       // 回写是 fire-and-forget，给它一个宏任务的机会
       await new Promise((resolve) => setTimeout(resolve, 20))
@@ -1079,7 +1079,7 @@ describe('命中回写：bulk 优先（阶段 20）', () => {
             },
           },
         }),
-        { query: '北单中断开奖' },
+        { query: '订单中断结算' },
       )
       await new Promise((resolve) => setTimeout(resolve, 20))
 

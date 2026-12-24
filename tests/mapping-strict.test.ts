@@ -58,7 +58,7 @@ describe('dynamic:strict 写入闸', () => {
     assert.ok(props !== undefined)
     // 签名是 (input, deps, options) —— 别写反；options 还必须带 embedding
     const { doc } = buildMemoryDoc(
-      { content: '验收样本：北单中断开奖要同时写 win_price 与 win_price_practical。' },
+      { content: '验收样本：订单中断结算要同时写 sample_amount 与 sample_amount_practical。' },
       { userId: 'xqh', personalPrefix: 'personal_memory_', defaultDomain: 'general' },
       { now: new Date('2026-11-11T00:00:00.000Z'), memoryId: 'm-test', embedding: null },
     )

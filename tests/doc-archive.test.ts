@@ -17,8 +17,8 @@ import { searchDocs } from '../src/memory/doc-search.ts'
 import { sendJson, startFakeEs } from './helpers/fake-es.ts'
 
 const SLICES = [
-  { _id: 'doc-9-0', _score: 5, _source: { doc_id: 'doc-9', title: '归档加密三选一', domain: 'backup-server', chunk_total: 2, source_paths: ['/docs/a.md'] } },
-  { _id: 'doc-9-1', _score: 4, _source: { doc_id: 'doc-9', title: '归档加密三选一', domain: 'backup-server', chunk_total: 2, source_paths: ['/docs/a.md'] } },
+  { _id: 'doc-9-0', _score: 5, _source: { doc_id: 'doc-9', title: '归档加密三选一', domain: 'example-service', chunk_total: 2, source_paths: ['/docs/a.md'] } },
+  { _id: 'doc-9-1', _score: 4, _source: { doc_id: 'doc-9', title: '归档加密三选一', domain: 'example-service', chunk_total: 2, source_paths: ['/docs/a.md'] } },
 ]
 
 function depsFor(url: string, extra: Record<string, unknown> = {}) {
@@ -80,7 +80,7 @@ test('归档：全部切片改 archived，并写一条带 doc_id 的冷引用', 
     assert.equal(coldRefs.length, 1, '必须留冷引用')
     assert.match(coldRefs[0]!.content, /doc-9/, '冷引用正文必须带 doc_id')
     assert.match(coldRefs[0]!.content, /includeArchived/, '要告诉人怎么找回')
-    assert.equal(coldRefs[0]!.domain, 'backup-server', '沿用文档自己的 domain')
+    assert.equal(coldRefs[0]!.domain, 'example-service', '沿用文档自己的 domain')
   } finally {
     await fake.close()
   }

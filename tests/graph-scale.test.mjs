@@ -20,7 +20,7 @@ function makeNodes(count, prefix) {
     scope: 'personal',
     label: `记忆 ${i}`,
     type: 'fact',
-    domain: ['demo-project', 'backup-server', 'dsh-memory-es'][i % 3],
+    domain: ['demo-project', 'example-service', 'dsh-memory-es'][i % 3],
     updatedAt: new Date(Date.UTC(2026, 0, 1) + i * 60000).toISOString(),
     status: 'active',
   }))

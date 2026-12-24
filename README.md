@@ -56,7 +56,7 @@ DSH（DeepSeek Harness）的记忆插件：用 Elasticsearch 做存储与检索�
 **检索质量**
 
 - 排序乘子：importance、命中次数、时间新鲜度、按类型的半衰期、访问强化
-- 标识符精确匹配（`content_exact`）：修 IK 把 `lot.bd_write_sync` 这类标识符切碎导致的召回丢失
+- 标识符精确匹配（`content_exact`）：修 IK 把 `app.order_sync` 这类标识符切碎导致的召回丢失
 - 失效与过期过滤；`identity` / `persona` / `journal` 默认不进普通检索
 - 双时间轴：`recorded_at` + 可选 `valid_from`，`memory_search(as_of=…)` 按事实成立时间回看（不是物理删除）
 

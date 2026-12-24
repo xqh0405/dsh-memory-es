@@ -74,14 +74,14 @@ chk 201 "$(code cons PUT '/team_knowledge/_doc/cons-probe?refresh=true' \
 
 echo '== C. 检索链路（IK + dense_vector + kNN）=='
 vec=$(curl -sS --max-time 60 http://127.0.0.1:11434/api/embeddings \
-      -d '{"model":"bge-m3","prompt":"北单中断开奖必须同时写 win_price 和 win_price_practical"}' \
+      -d '{"model":"bge-m3","prompt":"订单中断结算必须同时写 sample_amount 和 sample_amount_practical"}' \
       | python3 -c 'import sys,json;e=json.load(sys.stdin)["embedding"];print(json.dumps(e))')
 doc=$(python3 - "$vec" <<'PY'
 import json,sys
 vec=json.loads(sys.argv[1])
 print(json.dumps({
   "memory_id":"knn-probe","user_id":"xqh",
-  "content":"北单中断开奖必须同时写 win_price 和 win_price_practical，否则按 practical 统计的中奖会算 0",
+  "content":"订单中断结算必须同时写 sample_amount 和 sample_amount_practical，否则按 practical 统计的结果会算 0",
   "embedding":vec,"memory_type":"fact","domain":"demo-project",
   "privacy":"normal","promote_state":"none","status":"active",
   "content_sha256":"knn-probe","created_at":"2026-10-25T04:00:00Z","updated_at":"2026-10-25T04:00:00Z"
@@ -104,7 +104,7 @@ chk knn-probe "$top" "kNN 用中文问句召回命中（换说法）"
 
 bm25=$(es_curl "$READ_USER:$READ_PASS" -H 'Content-Type: application/json' \
   -X POST "$ES/$PERSONAL/_search" \
-  -d '{"query":{"match":{"content":"win_price_practical"}},"size":1,"_source":["memory_id"]}' \
+  -d '{"query":{"match":{"content":"sample_amount_practical"}},"size":1,"_source":["memory_id"]}' \
   | python3 -c 'import sys,json;h=json.load(sys.stdin)["hits"]["hits"];print(h[0]["_source"]["memory_id"] if h else "NONE")')
 chk knn-probe "$bm25" "BM25 精确命中错误码/字段名"
 

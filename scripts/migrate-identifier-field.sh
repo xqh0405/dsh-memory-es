@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # 增加 content_exact 字段并回填（阶段 1：标识符精确匹配）。
 #
-# 为什么要它：`lot.bd_write_sync` 这类标识符在 ik_max_word 下被切碎，
+# 为什么要它：`app.order_sync` 这类标识符在 ik_max_word 下被切碎，
 # 实测 BM25 只有 13.9，导致「精确问某个函数/任务名」的查询排在噪声之后。
-# 这里用 standard 分析器单独存一份正文：UAX#29 会把 `lot.bd_write_sync`
+# 这里用 standard 分析器单独存一份正文：UAX#29 会把 `app.order_sync`
 # 保留成单个 token（下划线与点号在字母之间不产生边界），而中文仍然逐字可搜。
 #
 # 幂等：字段已存在时 PUT _mapping 是空操作；回填只处理「还没有 content_exact」的文档。
@@ -77,7 +77,7 @@ echo '== 校验：抽一条含标识符的文档，看 standard 是否保留完�
 es -X GET "$ES/$PERSONAL/_search?size=1" -d @- <<'JSON' | head -c 600 || true
 {
   "_source": ["content_exact"],
-  "query": { "match_phrase": { "content_exact": "lot.bd_write_sync" } }
+  "query": { "match_phrase": { "content_exact": "app.order_sync" } }
 }
 JSON
 echo

@@ -69,7 +69,7 @@ describe('buildFilters', () => {
 
 describe('bm25Body', () => {
   test('size / _source 排除向量 / 字段权重 / filter 复用', () => {
-    const body = bm25Body('  比赛腰斩怎么结算 ', { domain: 'demo-project', now: NOW }, 12)
+    const body = bm25Body('  服务中断怎么结算 ', { domain: 'demo-project', now: NOW }, 12)
     assert.equal(body.size, 12)
     assert.deepEqual(body._source, { excludes: [...DEFAULT_SOURCE_EXCLUDES] })
     assert.deepEqual(body.query, {
@@ -78,7 +78,7 @@ describe('bm25Body', () => {
           {
             multi_match: {
               // 阶段 41 默认关：查询改写不生效时，BM25 仍用原句
-              query: '比赛腰斩怎么结算',
+              query: '服务中断怎么结算',
               // summary 是蒸馏产出的一句话，必须参与 BM25（否则蒸馏白存）
               fields: ['content^2', 'summary^1.5', 'semantic_keywords^1.5'],
               type: 'best_fields',
@@ -208,10 +208,10 @@ describe('阶段 13：as-of 过滤', () => {
 
 describe('阶段 41：查询改写开关（默认全关）', () => {
   test('strip 打开才去疑问词；默认保留原句', () => {
-    const off = bm25Body('比赛腰斩怎么结算', {}, 10)
-    assert.equal((off.query as { bool: { must: Array<{ multi_match: { query: string } }> } }).bool.must[0].multi_match.query, '比赛腰斩怎么结算')
-    const onQuery = bm25Body('比赛腰斩怎么结算', {}, 10, [], { strip: true })
-    assert.equal((onQuery.query as { bool: { must: Array<{ multi_match: { query: string } }> } }).bool.must[0].multi_match.query, '比赛腰斩 结算')
+    const off = bm25Body('服务中断怎么结算', {}, 10)
+    assert.equal((off.query as { bool: { must: Array<{ multi_match: { query: string } }> } }).bool.must[0].multi_match.query, '服务中断怎么结算')
+    const onQuery = bm25Body('服务中断怎么结算', {}, 10, [], { strip: true })
+    assert.equal((onQuery.query as { bool: { must: Array<{ multi_match: { query: string } }> } }).bool.must[0].multi_match.query, '服务中断 结算')
   })
 
   test('whole 打开才加英文整词的 match_phrase（默认不加）', () => {

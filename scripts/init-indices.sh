@@ -392,5 +392,5 @@ print("  字段数:", len(props), "| embedding.dims:", props["embedding"].get("d
 '
 echo '--- IK 分词验证 ---'
 es -X POST "$ES/_analyze" \
-  -d '{"analyzer":"ik_max_word","text":"北单中断开奖，win_price 与 win_price_practical 必须同时写入"}' \
+  -d '{"analyzer":"ik_max_word","text":"订单中断结算，sample_amount 与 sample_amount_practical 必须同时写入"}' \
   | python3 -c 'import sys,json;print("  " + " / ".join(t["token"] for t in json.load(sys.stdin)["tokens"]))'

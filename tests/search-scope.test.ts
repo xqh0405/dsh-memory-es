@@ -42,7 +42,7 @@ function startScopedFake() {
       hits: {
         total: { value: personal ? 1 : 0, relation: 'eq' },
         hits: personal
-          ? [{ _id: 'm-1', _score: 10, _source: doc('m-1', '北单同步要逐位对拍赔率列') }]
+          ? [{ _id: 'm-1', _score: 10, _source: doc('m-1', '订单同步要逐位对拍金额列') }]
           : [],
       },
     })
@@ -69,7 +69,7 @@ describe('阶段 36：检索的索引作用域', () => {
     const fake = await startScopedFake()
     try {
       const deps = makeDeps(fake.url, 'alice')
-      const result = await searchMemories(deps, { query: '北单 同步', scope: 'both', limit: 5 })
+      const result = await searchMemories(deps, { query: '订单 同步', scope: 'both', limit: 5 })
 
       const paths = fake.requests.map((r) => r.path)
       assert.ok(paths.length > 0, '应该有请求发生')
@@ -88,7 +88,7 @@ describe('阶段 36：检索的索引作用域', () => {
   test('只查个人作用域时不碰团队索引', async () => {
     const fake = await startScopedFake()
     try {
-      await searchMemories(makeDeps(fake.url, 'bob'), { query: '北单 同步', scope: 'personal', limit: 5 })
+      await searchMemories(makeDeps(fake.url, 'bob'), { query: '订单 同步', scope: 'personal', limit: 5 })
       const paths = fake.requests.map((r) => r.path)
       assert.ok(paths.every((p) => p.startsWith('/personal_memory_bob/_search')))
     } finally {
@@ -101,7 +101,7 @@ describe('阶段 36：失效条目不得被检索到（机制断言）', () => {
   test('检索请求的 filter 必须带 status=active', async () => {
     const fake = await startScopedFake()
     try {
-      await searchMemories(makeDeps(fake.url, 'xqh'), { query: '北单 同步', scope: 'both', limit: 5 })
+      await searchMemories(makeDeps(fake.url, 'xqh'), { query: '订单 同步', scope: 'both', limit: 5 })
       const bodies = fake.requests.map((r) => JSON.parse(r.body) as {
         query?: { bool?: { filter?: unknown[] } }
       })

@@ -23,7 +23,7 @@ import { writeGate, esSkipReason, loadEsTestEnv, type EsTestEnv } from './helper
 const MARKER_DOMAIN = '__consol_it'
 const CONFLICT_DOMAIN = '__consol_it_conflict'
 const AUDIT_INDEX = 'memory_audit'
-const CLEAN_A = '整理集成测试：北单中断开奖要同时写 win_price 与 win_price_practical，否则统计口径会错。'
+const CLEAN_A = '整理集成测试：订单中断结算要同时写 sample_amount 与 sample_amount_practical，否则统计口径会错。'
 const CLEAN_B = '整理集成测试：发布流水线生产 job 只认 main 分支，测试 job 只认 test 分支。'
 const SECRET = '整理集成测试：数据库密码 password=Realsecret123 不能进团队库。'
 
@@ -180,7 +180,7 @@ function defineConsolidateIntegration(e: EsTestEnv): void {
 
     test('冲突样本（反义结论）→ pending 落库、带 conflict_with、且不进检索', async () => {
       const baselineId = 'conflict-baseline'
-      const baselineContent = '北单中断开奖必须同时写 win_price 与 win_price_practical。'
+      const baselineContent = '订单中断结算必须同时写 sample_amount 与 sample_amount_practical。'
       // 团队库先放一条「已批准」的基准结论——**必须带向量**，否则 kNN 根本找不到它，
       // 冲突判定就没有对手可比（第一版就是漏了这一步，表现为 verdict=new）。
       const baselineVector = await embed.embed(baselineContent)
@@ -206,7 +206,7 @@ function defineConsolidateIntegration(e: EsTestEnv): void {
       )
       // 个人记忆给出相反结论（相似度会很高，正是 §9.4 要拦的那种）
       const saved = await saveMemory(saveDeps, {
-        content: '北单中断开奖禁止同时写 win_price 与 win_price_practical。',
+        content: '订单中断结算禁止同时写 sample_amount 与 sample_amount_practical。',
         domain: CONFLICT_DOMAIN,
       })
 
@@ -244,7 +244,7 @@ function defineConsolidateIntegration(e: EsTestEnv): void {
           dims: 1024,
           retrieval: { topK: 20, rrfK: 60, limit: 8 },
         },
-        { query: '北单中断开奖 写 win_price', scope: 'team', domain: [CONFLICT_DOMAIN], limit: 8 },
+        { query: '订单中断结算 写 sample_amount', scope: 'team', domain: [CONFLICT_DOMAIN], limit: 8 },
       )
       assert.equal(
         search.hits.some((hit) => hit.memory_id === pendingDocs.hits[0].id),

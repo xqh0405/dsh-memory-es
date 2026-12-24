@@ -40,7 +40,7 @@ A memory plugin for DeepSeek Harness (DSH): an Elasticsearch-backed, two-layer m
 **Retrieval quality**
 
 - Ranking multipliers: importance, hit count, freshness, type-specific half-life, access reinforcement.
-- Exact identifier matching (`content_exact`) prevents IK tokenization from splitting identifiers such as `lot.bd_write_sync`.
+- Exact identifier matching (`content_exact`) prevents IK tokenization from splitting identifiers such as `app.order_sync`.
 - Expired/superseded filtering; `identity` / `persona` / `journal` are excluded from ordinary search by default.
 - Dual timeline: `recorded_at` plus optional `valid_from`; `memory_search(as_of=…)` asks what was considered true at a point in time (history remains queryable, not deleted).
 

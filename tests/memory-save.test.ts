@@ -136,7 +136,7 @@ const EXEC = { signal: new AbortController().signal } as unknown as ToolRunConte
 describe('buildMemoryDoc（纯函数）', () => {
   test('注入 user_id、状态、时间；sha 用归一化正文；原文照存', () => {
     const built = buildMemoryDoc(
-      { content: '  北单中断开奖要同时写 win_price 和 practical  ' },
+      { content: '  订单中断结算要同时写 sample_amount 和 practical  ' },
       { userId: 'xqh', personalPrefix: 'personal_memory_', defaultDomain: 'demo-project' },
       { now: NOW, memoryId: FIXED_ID, embedding: VECTOR },
     )
@@ -153,10 +153,10 @@ describe('buildMemoryDoc（纯函数）', () => {
     // 阶段 49：两条时间轴。缺省 valid_from = 记录时刻，等价于旧行为
     assert.equal(built.doc.recorded_at, NOW.toISOString(), '事务时间 = 写入时刻')
     assert.equal(built.doc.valid_from, NOW.toISOString(), '缺省 valid_from = 记录时刻')
-    assert.equal(built.doc.content, '  北单中断开奖要同时写 win_price 和 practical  ', '原文照存')
+    assert.equal(built.doc.content, '  订单中断结算要同时写 sample_amount 和 practical  ', '原文照存')
     assert.equal(built.doc.content_exact, built.doc.content, '标识符字段与正文同源（standard 分词副本）')
     assert.equal(built.doc.importance, 'normal', '缺省 normal：没有信号时排序不偏')
-    assert.equal(built.contentSha256, sha256Hex(normalizeContent('  北单中断开奖要同时写 win_price 和 practical  ')))
+    assert.equal(built.contentSha256, sha256Hex(normalizeContent('  订单中断结算要同时写 sample_amount 和 practical  ')))
     assert.deepEqual(built.doc.embedding, VECTOR)
   })
 
@@ -288,11 +288,11 @@ describe('buildMemoryDoc（纯函数）', () => {
 
   test('显式 domain 优先于缺省值', () => {
     const built = buildMemoryDoc(
-      { content: '一句事实', domain: 'backup-server' },
+      { content: '一句事实', domain: 'example-service' },
       { userId: 'u', personalPrefix: 'p_', defaultDomain: 'general' },
       { now: NOW, memoryId: 'a', embedding: null },
     )
-    assert.equal(built.doc.domain, 'backup-server')
+    assert.equal(built.doc.domain, 'example-service')
   })
 
   test('拒绝清单：空内容 / 超长 / 未知枚举 / 非法 ttl / 缺 userId', () => {
@@ -622,11 +622,11 @@ describe('写开关（阶段 24）', () => {
     try {
       const deps = makeDeps(fake, {
         writeMode: 'on',
-        writeModeByDomain: { 'huoxin-data': 'readonly' },
+        writeModeByDomain: { 'demo-data': 'readonly' },
       })
       const blocked = await saveMemory(deps, {
-        content: 'huoxin-data 域被设为只读',
-        domain: 'huoxin-data',
+        content: 'demo-data 域被设为只读',
+        domain: 'demo-data',
       })
       assert.equal(blocked.status, 'rejected')
       assert.equal(written.length, 0, '被域开关挡住')

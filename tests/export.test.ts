@@ -28,7 +28,7 @@ const META = { generatedAt: NOW, teamIndex: 'team_knowledge', endpoint: 'https:/
 function doc(over: Partial<TeamDocForExport> = {}): TeamDocForExport {
   return {
     doc_id: 'd1',
-    content: '北单中断开奖必须同时写两个字段。',
+    content: '订单中断结算必须同时写两个字段。',
     memory_type: 'fact',
     domain: 'demo-project',
     topic_key: 'demo-project:abc',
@@ -74,7 +74,7 @@ describe('renderDomainMarkdown', () => {
     assert.match(md, /review_state ∈ \{auto, approved\}/)
     assert.match(md, /xqh \/ `m1` @ 2026-10-01T00:00:00Z/)
     assert.match(md, /doc_id：`d1`/)
-    assert.match(md, /北单中断开奖必须同时写两个字段/)
+    assert.match(md, /订单中断结算必须同时写两个字段/)
   })
 
   test('多条按 promoted_at 升序编号', () => {

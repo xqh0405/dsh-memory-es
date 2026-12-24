@@ -78,7 +78,7 @@ const PERSONAL_PATTERNS: Array<{ pattern: RegExp; replace: string }> = [
 /**
  * 家目录归一：把 `/home/<当前用户>` 换成 `~`。
  *
- * 为什么只换当前用户、不换所有 `/home/*`：`/home/docker-data/lottery` 是**另一台机器的真实路径**，
+ * 为什么只换当前用户、不换所有 `/home/*`：`/home/docker-data/other-project` 是**另一台机器的真实路径**，
  * 抹成 `~` 反而丢信息。只把「你自己的家目录」相对化——同事看到 `~/code/foo` 会理解成
  * 「我自己的 home 下」，而 `/home/someone/code/foo` 会让他误判「这条是别人的、我这没有」。
  *

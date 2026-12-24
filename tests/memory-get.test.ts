@@ -50,7 +50,7 @@ describe('getMemories', () => {
       m1: {
         memory_id: 'm1',
         user_id: 'xqh',
-        content: '北单同步要逐位对拍赔率列',
+        content: '订单同步要逐位对拍金额列',
         summary: '一句话摘要',
         memory_type: 'fact',
         domain: 'demo-project',
@@ -64,11 +64,11 @@ describe('getMemories', () => {
     try {
       const result = await getMemories(makeDeps(fake), { memory_ids: ['m1'] })
       assert.equal(result.hits.length, 1)
-      assert.equal(result.hits[0]?.content, '北单同步要逐位对拍赔率列')
+      assert.equal(result.hits[0]?.content, '订单同步要逐位对拍金额列')
       assert.equal(result.hits[0]?.summary, '一句话摘要')
       assert.equal(result.hits[0]?.confirmed_use, 3)
       assert.equal(result.missing.length, 0)
-      assert.match(result.text, /北单同步/)
+      assert.match(result.text, /订单同步/)
     } finally {
       await fake.close()
     }

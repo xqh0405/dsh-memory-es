@@ -77,9 +77,9 @@ describe('inject-cache', () => {
 
   test('归一化后的 key：全半角与空白差异命中同一条', () => {
     const { cache } = make()
-    cache.set(normalizeContent('北单 同步'), 'x', { outcome: 'injected' })
+    cache.set(normalizeContent('订单 同步'), 'x', { outcome: 'injected' })
     // 调用方负责归一化；这里验证「同一句话的不同写法确实归一成同一个 key」
-    assert.equal(normalizeContent('北单　同步  '), normalizeContent('北单 同步'))
-    assert.ok(cache.get(normalizeContent('北单　同步  ')))
+    assert.equal(normalizeContent('订单　同步  '), normalizeContent('订单 同步'))
+    assert.ok(cache.get(normalizeContent('订单　同步  ')))
   })
 })

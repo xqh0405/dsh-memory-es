@@ -241,7 +241,7 @@ export function buildFilters(options: MetaFilterOptions = {}): EsFilter[] {
 
 /**
  * 标识符专用字段：用 `standard` 分析器存一份正文。
- * IK 会把 `lot.bd_write_sync` 切碎（实测 BM25 只有 13.9），standard 按 UAX#29
+ * IK 会把 `app.order_sync` 切碎（实测 BM25 只有 13.9），standard 按 UAX#29
  * 保留完整 token，中文仍逐字可搜。
  */
 export const IDENTIFIER_FIELD = 'content_exact'
@@ -253,7 +253,7 @@ export const IDENTIFIER_BOOST = 5
  * 从查询里挑出「像标识符」的片段，用于 content_exact 的精确短语匹配。
  *
  * 判定刻意保守——只有下面任一条成立才算：
- *  · 含分隔符 `._:/@#`（lot.bd_write_sync、docker-compose.yml、ssh.example.com）
+ *  · 含分隔符 `._:/@#`（app.order_sync、docker-compose.yml、ssh.example.com）
  *  · 驼峰（ZooKeeper、createOrder）
  *  · 字母数字混合（E101、PM2、HTTP2）
  *

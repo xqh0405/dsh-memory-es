@@ -76,7 +76,7 @@ async function main() {
   const created: string[] = []
   for (let i = 0; i < opts.count; i += 1) {
     const marker = randomUUID().slice(0, 8)
-    const content = `写入成本测量条目 ${marker}：北单同步必须逐位对拍赔率列，窗口内不要重跑`
+    const content = `写入成本测量条目 ${marker}：订单同步必须逐位对拍金额列，窗口内不要重跑`
     const t0 = Date.now()
     const saved = await saveMemory(saveDeps, { content })
     saveMs.push(Date.now() - t0)

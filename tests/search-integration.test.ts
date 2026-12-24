@@ -26,7 +26,7 @@ const RETRIEVAL = { topK: 20, rrfK: 60, limit: 8 }
 
 /** 三条主题互不相同的记忆，用来验“换说法也能命中”和“噪声不命中” */
 const MEMORIES = [
-  '北单中断开奖时，必须同时写 win_price 与 win_price_practical，否则按 practical 统计的中奖会是 0。',
+  '订单中断结算时，必须同时写 sample_amount 与 sample_amount_practical，否则按 practical 统计的结果会是 0。',
   '发布流水线选错分支会白跑：生产 job 只认 main，测试 job 只认 test。',
   '本机 Ollama 停掉后，embedding 请求会直接 connection refused，写入要降级成纯关键词。',
 ]
@@ -97,19 +97,19 @@ function defineSearchIntegration(e: EsTestEnv): void {
       assert.equal(left, 0, `清理后仍有 ${left} 条残留`)
     })
 
-    test('换说法也能命中（「比赛腰斩怎么结算」→ 北单中断开奖那条）', async (t) => {
+    test('换说法也能命中（「服务中断怎么结算」→ 订单中断结算那条）', async (t) => {
       if (!ollamaReady) return t.skip('Ollama 不可达，语义召回无法验证')
-      const result = await searchMemories(searchDeps(), { query: '比赛腰斩了怎么结算', domain: [MARKER_DOMAIN] })
+      const result = await searchMemories(searchDeps(), { query: '服务中断了怎么结算', domain: [MARKER_DOMAIN] })
       assert.equal(result.degraded, false)
       assert.equal(result.note, 'ok')
       assert.ok(result.hits.length >= 1, '至少要命中一条')
-      assert.match(result.hits[0].content, /win_price_practical|中断开奖/)
+      assert.match(result.hits[0].content, /sample_amount_practical|中断结算/)
     })
 
     test('精确标识符查询必中（接口名/字段名不改写）', async (t) => {
       if (!ollamaReady) return t.skip('Ollama 不可达')
-      const result = await searchMemories(searchDeps(), { query: 'win_price_practical', domain: [MARKER_DOMAIN] })
-      assert.ok(result.hits.some((hit) => hit.content.includes('win_price_practical')))
+      const result = await searchMemories(searchDeps(), { query: 'sample_amount_practical', domain: [MARKER_DOMAIN] })
+      assert.ok(result.hits.some((hit) => hit.content.includes('sample_amount_practical')))
     })
 
     test('噪声查询不给结果（low_confidence 或 no_match，不硬凑）', async (t) => {
@@ -141,7 +141,7 @@ function defineSearchIntegration(e: EsTestEnv): void {
     })
 
     test('scope=team 在空团队库上返回 no_match（不报错、也不越界读个人库）', async () => {
-      const result = await searchMemories(searchDeps(), { query: '北单', scope: 'team', domain: [MARKER_DOMAIN] })
+      const result = await searchMemories(searchDeps(), { query: '订单', scope: 'team', domain: [MARKER_DOMAIN] })
       assert.equal(result.note, 'no_match')
       assert.deepEqual(result.hits, [])
     })
@@ -150,18 +150,18 @@ function defineSearchIntegration(e: EsTestEnv): void {
       const port = await closedPort()
       const broken = createEmbedder({ url: `http://127.0.0.1:${port}`, model: 'bge-m3', dims: 1024, timeoutMs: 2_000 })
       const result = await searchMemories(searchDeps({ embed: broken }), {
-        query: 'win_price_practical',
+        query: 'sample_amount_practical',
         domain: [MARKER_DOMAIN],
       })
       assert.equal(result.degraded, true)
       assert.equal(result.note, 'ok')
-      assert.ok(result.hits.some((hit) => hit.content.includes('win_price_practical')))
+      assert.ok(result.hits.some((hit) => hit.content.includes('sample_amount_practical')))
     })
 
     test('memory_type 过滤生效：查 preference 查不到这些 fact', async (t) => {
       if (!ollamaReady) return t.skip('Ollama 不可达')
       const result = await searchMemories(searchDeps(), {
-        query: '北单中断开奖',
+        query: '订单中断结算',
         domain: [MARKER_DOMAIN],
         memory_type: ['preference'],
       })

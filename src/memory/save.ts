@@ -1031,7 +1031,7 @@ export function defineSaveTool(deps: SaveDeps) {
       },
       domain: {
         type: 'string',
-        description: `业务域短标签（如 demo-project、backup-server），缺省取配置 defaults.domain。`,
+        description: `业务域短标签（如 demo-project、example-service），缺省取配置 defaults.domain。`,
       },
       valence: {
         type: 'number',

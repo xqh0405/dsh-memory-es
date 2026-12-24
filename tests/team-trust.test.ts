@@ -43,7 +43,7 @@ describe('toTeamDoc：把可信度写进团队文档', () => {
     verdict: 'team_worthy',
     reason: 'ok',
     rewritten_content: '团队知识：主源切换后要保留切换时间点',
-    domain: 'huoxin-data',
+    domain: 'demo-data',
     memory_type: 'fact',
     confidence: 0.9,
     distilled_by: 'rule',
@@ -52,7 +52,7 @@ describe('toTeamDoc：把可信度写进团队文档', () => {
     memory_id: 'm1',
     content: '个人原文',
     memory_type: 'fact',
-    domain: 'huoxin-data',
+    domain: 'demo-data',
     created_at: '2026-11-01T00:00:00.000Z',
   }
   const base = { docId: 'd1', sourceUser: 'xqh', now: new Date('2026-11-16T00:00:00.000Z'), embedding: null }
@@ -76,7 +76,7 @@ describe('检索正文：团队条目显示来源与可信度', () => {
       memory_id: 't1',
       content: '主源切换后要保留切换时间点',
       memory_type: 'fact',
-      domain: 'huoxin-data',
+      domain: 'demo-data',
       updated_at: '2026-11-01T00:00:00.000Z',
       source: 'team',
       score: 1,

@@ -1569,7 +1569,7 @@ test('buildGraph：指向取不到端点的边计入 unresolved，不入图', ()
 
 test('buildGraph：按 domain 分团，计数与节点一致', () => {
   const graph = buildGraph(
-    [nodeOf('a', { domain: 'demo-project' }), nodeOf('b', { domain: 'demo-project' }), nodeOf('c', { domain: 'huoxin-data' })],
+    [nodeOf('a', { domain: 'demo-project' }), nodeOf('b', { domain: 'demo-project' }), nodeOf('c', { domain: 'demo-data' })],
     [{ source: 'a', target: 'b', weight: 0.7 }],
   )
   const total = graph.clusters.reduce((sum, cluster) => sum + cluster.count, 0)
