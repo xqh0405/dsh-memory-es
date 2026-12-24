@@ -92,7 +92,7 @@ describe('scanSensitive', () => {
   })
 
   test('SSH remote 的 user@host 不判邮箱（2026-12-07 误杀回归）', () => {
-    // 实测两条项目克隆记录因 origin 是 ssh://git@ssh.example.com:2233 被判 email 而 blocked
+    // 实测两条项目克隆记录因 origin 是 ssh://git@ssh.example.com 被判 email 而 blocked
     const sshCases = [
       'origin=ssh://git@git.example.com/team/demo-project.git',
       '子模块已从 ssh://git@git.example.com/team/demo-dependencies.git 拉取',
@@ -110,7 +110,7 @@ describe('scanSensitive', () => {
       '联系 xqh@gmail.com 处理',
       '提交身份 xqh@qq.com',
       // 非 ssh:// 前缀、且不是 git 系账号 → 仍按邮箱拦
-      'root@ssh.example.com:2233 是面板入口',
+      'root@ssh.example.com 是面板入口',
       // git 账号但后面不是冒号（不是 scp 语法）→ 仍按邮箱拦，宁可多报
       'git@ssh.example.com 这个账号要禁用',
     ]

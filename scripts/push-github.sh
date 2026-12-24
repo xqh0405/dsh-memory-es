@@ -86,8 +86,21 @@ DIFF=$(git diff --unified=0 "$PARENT"..HEAD -- . \
 # 排除本脚本自身：它就是脱敏规则的载体，必然含有这些模式字面量。
 ADDED=$(printf '%s\n' "$DIFF" | grep -E '^\+' | grep -vE '^\+\+\+' || true)
 
-# 阻断级：真实凭据与内网地址，出现就停
+# 阻断级：真实凭据与内网 IP，出现就停
 BLOCK_RE='(_authToken=|BEGIN [A-Z ]*PRIVATE KEY|ghp_[A-Za-z0-9]{20,}|sk-[A-Za-z0-9]{20,}|(192\.168|10\.|172\.(1[6-9]|2[0-9]|3[01]))\.[0-9]+\.[0-9]+)'
+# 阻断级本机词表：内部域名/TLD、私有 Git 主机端口、私有组织路径（如内部域名、私有端口、/私有组织/）
+# 不写死在脚本里（脚本会进公开树，写死等于泄露）；文件在 .gitignore 的 .state/ 下，不入库。
+# 2026-12-24：此前只有警告级且只查本次 diff，漏掉了既有测试夹具里的内部 Git 主机；
+# 现在 BLOCK_FILE 同时应用于「新增行」「提交说明」和「公开树全量」三层。
+BLOCK_FILE="${BLOCK_WORDS_FILE:-.state/redact-block.txt}"
+block_word_hit() {
+  [ -f "$BLOCK_FILE" ] || return 0
+  # 词表空行会匹配所有行，先过滤；改完仍为空则视为无词条
+  local patterns
+  patterns=$(grep -v '^[[:space:]]*$' "$BLOCK_FILE" || true)
+  [ -n "$patterns" ] || return 0
+  printf '%s\n' "$1" | grep -nF -f <(printf '%s\n' "$patterns") || true
+}
 # 警告级：内部标识（容器名、私有域名、业务项目名）**不写死在脚本里**——那本身就是泄露。
 # 从本地词表读，一行一个，词表在 .gitignore 的 .state/ 下，不入库。
 WARN_FILE="${WARN_WORDS_FILE:-.state/redact-words.txt}"
@@ -97,6 +110,15 @@ warn_hit() {
 }
 
 BLOCK_HITS=$(printf '%s\n' "$ADDED" | grep -nE "$BLOCK_RE" || true)
+BLOCK_HITS="${BLOCK_HITS}${BLOCK_HITS:+$'\n'}$(block_word_hit "$ADDED")"
+MSG_BLOCK_RE=$(printf '%s\n' "$MESSAGE" | grep -nE "$BLOCK_RE" || true)
+MSG_BLOCK_WORD=$(block_word_hit "$MESSAGE")
+if [ -n "$MSG_BLOCK_RE" ] || [ -n "$MSG_BLOCK_WORD" ]; then
+  echo "提交说明命中**阻断级**内容，已拒绝推送：" >&2
+  [ -n "$MSG_BLOCK_RE" ] && printf '%s\n' "$MSG_BLOCK_RE" >&2
+  [ -n "$MSG_BLOCK_WORD" ] && printf '%s\n' "$MSG_BLOCK_WORD" >&2
+  exit 2
+fi
 if [ -n "$BLOCK_HITS" ]; then
   echo "脱敏扫描命中**阻断级**内容，已拒绝推送：" >&2
   printf '%s\n' "$BLOCK_HITS" | head -10 >&2
@@ -116,7 +138,7 @@ fi
 BODY=""
 while IFS= read -r line; do
   [ -n "$line" ] || continue
-  if printf '%s' "$line" | grep -qE "$BLOCK_RE" || [ -n "$(warn_hit "$line")" ]; then
+  if printf '%s' "$line" | grep -qE "$BLOCK_RE" || [ -n "$(warn_hit "$line")" ] || [ -n "$(block_word_hit "$line")" ]; then
     BODY="${BODY}- （一条含内部信息的修改变更，已脱敏略去）"$'\n'
   else
     BODY="${BODY}- ${line}"$'\n'
@@ -124,6 +146,10 @@ while IFS= read -r line; do
 done < <(git log --no-merges --pretty='%s' "$PARENT"..HEAD)
 
 FULL_MESSAGE="${MESSAGE}"$'\n\n'"本次包含："$'\n'"${BODY}"
+if printf '%s\n' "$FULL_MESSAGE" | grep -qE "$BLOCK_RE" || [ -n "$(block_word_hit "$FULL_MESSAGE")" ]; then
+  echo "组装后的提交说明仍命中**阻断级**内容，已拒绝推送" >&2
+  exit 2
+fi
 
 echo "== 将要推送到 $REMOTE/$BRANCH 的一条记录 =="
 printf '%s\n' "$FULL_MESSAGE"
@@ -152,6 +178,24 @@ if [ -f "$EXCLUDE_FILE" ]; then
   echo "公开侧排除 $excluded 个文件（清单：$EXCLUDE_FILE）"
 else
   TREE=$(git rev-parse HEAD^{tree})
+fi
+
+# 全树阻断级扫描（本机词表）：不只查本次 diff——既有文件里的内网域名/私有仓库地址/私有组织路径也必须拦住
+# （公开树已按排除清单裁剪，所以扫 TREE 就是扫真正要公开的内容；通用凭据/IP 仍只查新增行，
+#   避免被既有测试夹具里的假 token/私钥示例和历史内网示例误拦）
+if [ -f "$BLOCK_FILE" ]; then
+  TREE_HITS=$(git grep -n -I -F -f <(grep -v '^[[:space:]]*$' "$BLOCK_FILE") "$TREE" -- . ':(exclude)scripts/push-github.sh')
+  TREE_RC=$?
+  if [ "$TREE_RC" -gt 1 ]; then
+    echo "公开树全量脱敏扫描执行失败（git grep 退出码 $TREE_RC），按 fail-closed 拒绝推送" >&2
+    exit 2
+  fi
+  if [ -n "$(printf '%s' "$TREE_HITS" | tr -d '[:space:]')" ]; then
+    echo "公开树全量脱敏扫描命中**阻断级**内容（内部域名/私有仓库地址/私有组织路径），已拒绝推送：" >&2
+    printf '%s\n' "$TREE_HITS" | head -15 >&2
+    echo "把这些行替换成占位符（如 example.com / git.example.com / team/）后再重跑；确属误报可在 $BLOCK_FILE 里调整词条" >&2
+    exit 2
+  fi
 fi
 NEW=$(git commit-tree "$TREE" -p "$PARENT" -m "$FULL_MESSAGE")
 echo "squash commit: $NEW"

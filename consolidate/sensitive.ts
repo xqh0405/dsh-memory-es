@@ -92,7 +92,7 @@ const RULES: Array<{ kind: SensitiveKind; pattern: RegExp; note: string }> = [
  * SSH remote 里的 `user@host` 不是邮箱（2026-12-07 修一条实际误杀）。
  *
  * 实测两条项目克隆记录被判 email 而 blocked，原文都是
- * `origin=ssh://git@ssh.example.com:2233/...` —— git 的 scp 语法 `user@host:path`
+ * `origin=ssh://git@ssh.example.com/...` —— git 的 scp 语法 `user@host:path`
  * 与邮箱字面同形，而 `ssh.example.com` 带 TLD 正好过 email 正则。
  *
  * 判据只认两种**确定**是 SSH 的写法，不放宽到任意 `user@host`：

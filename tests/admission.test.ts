@@ -56,7 +56,7 @@ describe('detectSecret：凭据形态', () => {
     ['sha256 十六进制', '归档 sha256 = 3f786850e387550fdab836ed7e6dc881de23001b7a3f3d3e7b9f0a1b2c3d4e5f'],
     ['git commit 短 hash', '线上跑的是 8b0efd5 那个提交'],
     ['公钥块', '-----BEGIN PUBLIC KEY-----\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA\n-----END PUBLIC KEY-----'],
-    ['没有密码的连接串', 'ssh://git@ssh.example.com:2233/ai-agent/team-skills.git'],
+    ['没有密码的连接串', 'ssh://git@git.example.com/team/team-skills.git'],
     ['中文说明性取值', '密码是见 ~/.dsh/secrets.env'],
     ['普通事实', '宝塔面板的 8888 端口已进安全组白名单，本机探测可达不代表没做来源限制。'],
     ['单词 pass 不算', '比赛已过截止时间，get_beidanstate_time 判成 1。'],
