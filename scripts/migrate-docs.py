@@ -47,7 +47,7 @@ OVERLAP = 150      # 相邻 chunk 重叠
 MAX_CHUNK = 2000   # 单个 chunk 硬上限（ES 侧不是问题，主要为向量质量）
 
 # index.json 没有 domain 字段，用标题/描述/来源路径里出现的项目名推断
-PROJECT_HINTS = ["lottery-cloud", "huoxin-data", "backup-server", "robot-task",
+PROJECT_HINTS = ["demo-project", "huoxin-data", "backup-server", "robot-task",
                  "jizhang", "crawler", "internal-service", "shared-library", "dsh"]
 
 

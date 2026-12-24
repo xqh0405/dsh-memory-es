@@ -1297,7 +1297,7 @@ window.__ModuleLoader__.load({
       general: 'tpGeneral',
     }
 
-    // 领域里只有「未分类」这个语义值需要翻；lottery-cloud 之类是业务代号，原样保留
+    // 领域里只有「未分类」这个语义值需要翻；demo-project 之类是业务代号，原样保留
     const DOMAIN_KEYS = { general: 'dmGeneral' }
 
     function typeLabel(value, t) {

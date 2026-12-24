@@ -82,7 +82,7 @@ vec=json.loads(sys.argv[1])
 print(json.dumps({
   "memory_id":"knn-probe","user_id":"xqh",
   "content":"北单中断开奖必须同时写 win_price 和 win_price_practical，否则按 practical 统计的中奖会算 0",
-  "embedding":vec,"memory_type":"fact","domain":"lottery-cloud",
+  "embedding":vec,"memory_type":"fact","domain":"demo-project",
   "privacy":"normal","promote_state":"none","status":"active",
   "content_sha256":"knn-probe","created_at":"2026-10-25T04:00:00Z","updated_at":"2026-10-25T04:00:00Z"
 }))

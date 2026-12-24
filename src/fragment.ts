@@ -337,7 +337,7 @@ export interface ActivationOptions {
 /**
  * 阶段 12：结果多样化——同一 domain 最多保留 `maxPerDomain` 条。
  *
- * 为什么需要：某个域的记忆天然多（比如 lottery-cloud 占了大半），RRF 之后很容易
+ * 为什么需要：某个域的记忆天然多（比如 demo-project 占了大半），RRF 之后很容易
  * 前 5 条里 4 条来自同一个域，把别的域的正确答案挤掉。这不是「排序错了」，
  * 而是「候选分布偏了」——所以在切片之前按域做一次配额，不动分数。
  *

@@ -49,7 +49,7 @@ test('空结果：命中 0 条时返回空列表且不抛错', async () => {
 test('域过滤：domain 参数真的进了查询条件', async () => {
   const fake = await startFakeEs((_req, res) => sendJson(res, 200, EMPTY))
   try {
-    await searchDocs(depsFor(fake.url), { query: '阶段', domain: ['lottery-cloud', 'huoxin-data'] })
+    await searchDocs(depsFor(fake.url), { query: '阶段', domain: ['demo-project', 'huoxin-data'] })
 
     const body = JSON.parse(fake.requests[0]?.body ?? '{}') as {
       query?: { bool?: { filter?: Array<{ terms?: { domain?: string[] } }> } }
@@ -59,7 +59,7 @@ test('域过滤：domain 参数真的进了查询条件', async () => {
     assert.equal(domainFilters.length, 1, 'domain 必须以 terms 过滤条件的形式出现一次')
     assert.deepEqual(
       domainFilters[0]?.terms?.domain,
-      ['lottery-cloud', 'huoxin-data'],
+      ['demo-project', 'huoxin-data'],
       '域列表要原样下发，不能被截断或改写',
     )
   } finally {

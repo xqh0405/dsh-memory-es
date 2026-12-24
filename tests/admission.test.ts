@@ -180,7 +180,7 @@ describe('looksLikeOpaqueSecret', () => {
     assert.equal(looksLikeOpaqueSecret('3f786850e387550fdab836ed7e6dc881de23001b7a3f3d3e7b9f0a1b2c3d4e5f'), false)
   })
   test('连字符串不命中', () => {
-    assert.equal(looksLikeOpaqueSecret('lottery-cloud-java-change-2026-11-01'), false)
+    assert.equal(looksLikeOpaqueSecret('demo-project-java-change-2026-11-01'), false)
   })
 })
 

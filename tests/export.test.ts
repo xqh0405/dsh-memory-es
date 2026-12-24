@@ -30,8 +30,8 @@ function doc(over: Partial<TeamDocForExport> = {}): TeamDocForExport {
     doc_id: 'd1',
     content: '北单中断开奖必须同时写两个字段。',
     memory_type: 'fact',
-    domain: 'lottery-cloud',
-    topic_key: 'lottery-cloud:abc',
+    domain: 'demo-project',
+    topic_key: 'demo-project:abc',
     source_user: 'xqh',
     source_memory_id: 'm1',
     promoted_at: '2026-10-01T00:00:00Z',
@@ -42,7 +42,7 @@ function doc(over: Partial<TeamDocForExport> = {}): TeamDocForExport {
 
 describe('safeFileName', () => {
   test('保留中文与连字符，路径分隔符/空白换成 -', () => {
-    assert.equal(safeFileName('lottery-cloud'), 'lottery-cloud')
+    assert.equal(safeFileName('demo-project'), 'demo-project')
     assert.equal(safeFileName('a/b:c d'), 'a-b-c-d')
     assert.equal(safeFileName('中文 域'), '中文-域')
   })
@@ -67,10 +67,10 @@ describe('groupByDomain', () => {
 
 describe('renderDomainMarkdown', () => {
   test('首行是生成标记；头部写清口径；每条带来源与 doc_id', () => {
-    const md = renderDomainMarkdown('lottery-cloud', [doc()], META)
+    const md = renderDomainMarkdown('demo-project', [doc()], META)
     const lines = md.split('\n')
     assert.equal(lines[0], GENERATED_MARKER)
-    assert.match(md, /# lottery-cloud/)
+    assert.match(md, /# demo-project/)
     assert.match(md, /review_state ∈ \{auto, approved\}/)
     assert.match(md, /xqh \/ `m1` @ 2026-10-01T00:00:00Z/)
     assert.match(md, /doc_id：`d1`/)

@@ -154,7 +154,7 @@ describe('mergeScopes', () => {
 
 describe('projectHit / renderText', () => {
   const fused = rrfFuse(
-    [[hit('id-1', 1, { memory_id: 'm-1', content: 'x'.repeat(600), memory_type: 'fact', domain: 'lottery-cloud', updated_at: '2026-10-25T12:00:00.000Z' })]],
+    [[hit('id-1', 1, { memory_id: 'm-1', content: 'x'.repeat(600), memory_type: 'fact', domain: 'demo-project', updated_at: '2026-10-25T12:00:00.000Z' })]],
     60,
   )[0]
 
@@ -178,7 +178,7 @@ describe('projectHit / renderText', () => {
       memory_id: 'm-1',
       content: '北单中断开奖要同时写两个字段',
       memory_type: 'fact',
-      domain: 'lottery-cloud',
+      domain: 'demo-project',
       updated_at: '2026-10-25T12:00:00.000Z',
       source: 'personal',
       score: 0.03,
@@ -462,7 +462,7 @@ describe('阶段 12：分级读取（projectHit）', () => {
   const hit: Fused = {
     id: 'm1',
     score: 0.9,
-    source: { memory_id: 'm1', content: long, memory_type: 'fact', domain: 'lottery-cloud', updated_at: '2026-10-01T00:00:00.000Z' },
+    source: { memory_id: 'm1', content: long, memory_type: 'fact', domain: 'demo-project', updated_at: '2026-10-01T00:00:00.000Z' },
     routeRanks: [1],
     fusedScore: 0.03,
   }

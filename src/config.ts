@@ -579,7 +579,7 @@ export const Config = z.object({
   }),
   defaults: z.object({
     domain: z.string().default('general')
-      .description('memory_save 未显式给 domain 时的缺省值；建议按项目填（如 lottery-cloud）。')
+      .description('memory_save 未显式给 domain 时的缺省值；建议按项目填（如 demo-project）。')
       .volatile(),
   }),
   /**

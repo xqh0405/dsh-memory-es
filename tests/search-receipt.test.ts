@@ -388,7 +388,7 @@ describe('阶段 12：detail 分级读取', () => {
                   memory_id: 'long',
                   content: LONG,
                   memory_type: 'fact',
-                  domain: 'lottery-cloud',
+                  domain: 'demo-project',
                   updated_at: '2026-10-01T00:00:00.000Z',
                 },
               },

@@ -47,14 +47,14 @@ describe('buildFilters', () => {
     const now = new Date('2026-10-25T12:00:00.000Z')
     const filters = buildFilters({
       memory_type: 'decision',
-      domain: 'lottery-cloud',
+      domain: 'demo-project',
       updatedWithinDays: 30,
       now,
     })
     assert.deepEqual(filters, [
       { term: { status: 'active' } },
       { term: { memory_type: 'decision' } },
-      { term: { domain: 'lottery-cloud' } },
+      { term: { domain: 'demo-project' } },
       { range: { updated_at: { gte: '2026-09-25T12:00:00.000Z' } } },
       ...freshOnlyFilters(now),
     ])
@@ -69,7 +69,7 @@ describe('buildFilters', () => {
 
 describe('bm25Body', () => {
   test('size / _source 排除向量 / 字段权重 / filter 复用', () => {
-    const body = bm25Body('  比赛腰斩怎么结算 ', { domain: 'lottery-cloud', now: NOW }, 12)
+    const body = bm25Body('  比赛腰斩怎么结算 ', { domain: 'demo-project', now: NOW }, 12)
     assert.equal(body.size, 12)
     assert.deepEqual(body._source, { excludes: [...DEFAULT_SOURCE_EXCLUDES] })
     assert.deepEqual(body.query, {
@@ -85,7 +85,7 @@ describe('bm25Body', () => {
             },
           },
         ],
-        filter: [{ term: { status: 'active' } }, { term: { domain: 'lottery-cloud' } }, ...freshOnlyFilters(NOW)],
+        filter: [{ term: { status: 'active' } }, { term: { domain: 'demo-project' } }, ...freshOnlyFilters(NOW)],
       },
     })
   })

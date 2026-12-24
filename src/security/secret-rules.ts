@@ -137,9 +137,9 @@ export function looksLikeOpaqueSecret(token: string): boolean {
   // 必须大小写与数字混排：随机密钥几乎必然如此，普通标识符很难同时满足
   if (!/[A-Z]/.test(token) || !/[a-z]/.test(token) || !/[0-9]/.test(token)) return false
   // 含 base64 标点（+ / = / _）的长度 40 就够可疑；纯字母数字的长串要更长才判，
-  // 否则 `lottery-cloud-java-change` 这类连字符串会被误伤。
+  // 否则 `demo-project-java-change` 这类连字符串会被误伤。
   // 带 base64 标点或常见口令符号的，32 位就够可疑；纯字母数字的长串要 48 位，
-  // 否则 `lottery-cloud-java-change` 这类连字符串会被误伤（- 在字符类里）
+  // 否则 `demo-project-java-change` 这类连字符串会被误伤（- 在字符类里）
   return /[+/=_!@#$%^&*()+~]/.test(token) ? true : token.length >= 48
 }
 

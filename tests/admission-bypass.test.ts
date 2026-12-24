@@ -76,6 +76,6 @@ describe('误杀防线：这些不该被隔离', () => {
 
   test('占位符与连字符标识符', () => {
     assert.equal(detectSecret('password: <your-password>'), null)
-    assert.equal(looksLikeOpaqueSecret('lottery-cloud-java-change-2026-11-01'), false)
+    assert.equal(looksLikeOpaqueSecret('demo-project-java-change-2026-11-01'), false)
   })
 })

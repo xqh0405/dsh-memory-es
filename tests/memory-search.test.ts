@@ -38,7 +38,7 @@ function doc(id: string, extra: Record<string, unknown> = {}): Record<string, un
     memory_id: `m-${id}`,
     content: `内容-${id}`,
     memory_type: 'fact',
-    domain: 'lottery-cloud',
+    domain: 'demo-project',
     updated_at: '2026-10-20T00:00:00.000Z',
     content_sha256: `hash-${id}`,
     ...extra,
@@ -364,7 +364,7 @@ describe('searchMemories 编排', () => {
       const result = await searchMemories(h.deps(), {
         query: 'q',
         scope: 'team',
-        domain: ['lottery-cloud', 'backup-server'],
+        domain: ['demo-project', 'backup-server'],
       })
       assert.equal(result.filtered, true)
       assert.equal(result.state, 'filtered', '有结果但带收窄条件 → state=filtered')
@@ -375,7 +375,7 @@ describe('searchMemories 编排', () => {
       // 按 domain 分层：团队库放行「本域 + general」，否则跨域通用知识永远看不到
       assert.deepEqual(
         body.query.bool.filter.find((item) => 'terms' in item),
-        { terms: { domain: ['lottery-cloud', 'backup-server', 'general'] } },
+        { terms: { domain: ['demo-project', 'backup-server', 'general'] } },
       )
     } finally {
       await h.fake.close()

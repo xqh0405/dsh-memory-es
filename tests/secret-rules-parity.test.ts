@@ -54,7 +54,7 @@ const MUST_PASS: string[] = [
   'password=******',
   '密码是见文档', // 说明文字，不是值
   'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855', // sha256，公开可共享
-  'lottery-cloud-java-change', // 连字符串，不是密钥
+  'demo-project-java-change', // 连字符串，不是密钥
   '这是公钥\n-----BEGIN PUBLIC KEY-----\nMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE\n-----END PUBLIC KEY-----',
 ]
 

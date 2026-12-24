@@ -137,7 +137,7 @@ describe('buildMemoryDoc（纯函数）', () => {
   test('注入 user_id、状态、时间；sha 用归一化正文；原文照存', () => {
     const built = buildMemoryDoc(
       { content: '  北单中断开奖要同时写 win_price 和 practical  ' },
-      { userId: 'xqh', personalPrefix: 'personal_memory_', defaultDomain: 'lottery-cloud' },
+      { userId: 'xqh', personalPrefix: 'personal_memory_', defaultDomain: 'demo-project' },
       { now: NOW, memoryId: FIXED_ID, embedding: VECTOR },
     )
     assert.equal(built.index, 'personal_memory_xqh')
@@ -147,7 +147,7 @@ describe('buildMemoryDoc（纯函数）', () => {
     assert.equal(built.doc.promote_state, 'none')
     assert.equal(built.doc.memory_type, 'fact')
     assert.equal(built.doc.privacy, 'normal')
-    assert.equal(built.doc.domain, 'lottery-cloud', '缺省 domain 取配置')
+    assert.equal(built.doc.domain, 'demo-project', '缺省 domain 取配置')
     assert.equal(built.doc.created_at, NOW.toISOString())
     assert.equal(built.doc.updated_at, NOW.toISOString())
     // 阶段 49：两条时间轴。缺省 valid_from = 记录时刻，等价于旧行为
@@ -187,7 +187,7 @@ describe('buildMemoryDoc（纯函数）', () => {
   test('非事实类（identity）只能落 pending，需审核台采纳才生效', () => {
     const built = buildMemoryDoc(
       { content: '用户偏好先给结论再解释', memory_type: 'identity' },
-      { userId: 'xqh', personalPrefix: 'personal_memory_', defaultDomain: 'lottery-cloud' },
+      { userId: 'xqh', personalPrefix: 'personal_memory_', defaultDomain: 'demo-project' },
       { now: NOW, memoryId: FIXED_ID, embedding: null },
     )
     assert.equal(built.doc.status, 'pending', 'identity 必须是 pending（不能直写生效）')
@@ -200,7 +200,7 @@ describe('buildMemoryDoc（纯函数）', () => {
         () => buildMemoryDoc(
           // 故意传**非法** memory_type（MemoryType 联合里没有它们），断言必须被拒
           { content: 'x', memory_type: type as never },
-          { userId: 'xqh', personalPrefix: 'personal_memory_', defaultDomain: 'lottery-cloud' },
+          { userId: 'xqh', personalPrefix: 'personal_memory_', defaultDomain: 'demo-project' },
           { now: NOW, memoryId: FIXED_ID, embedding: null },
         ),
         /未知 memory_type/,
@@ -211,7 +211,7 @@ describe('buildMemoryDoc（纯函数）', () => {
     // 事实类不受影响：正常入库即生效
     const fact = buildMemoryDoc(
       { content: '一条事实' },
-      { userId: 'xqh', personalPrefix: 'personal_memory_', defaultDomain: 'lottery-cloud' },
+      { userId: 'xqh', personalPrefix: 'personal_memory_', defaultDomain: 'demo-project' },
       { now: NOW, memoryId: FIXED_ID, embedding: null },
     )
     assert.equal(fact.doc.status, 'active', '事实类仍是 active')
@@ -633,7 +633,7 @@ describe('写开关（阶段 24）', () => {
 
       const allowed = await saveMemory(deps, {
         content: '其它域照常写',
-        domain: 'lottery-cloud',
+        domain: 'demo-project',
       })
       assert.equal(allowed.status, 'created')
       assert.equal(written.length, 1, '未命中的域回落到全局 on')

@@ -125,7 +125,7 @@ function doc(id: string, extra: Record<string, unknown> = {}): Record<string, un
     user_id: 'xqh',
     content: `内容-${id}`,
     memory_type: 'fact',
-    domain: 'lottery-cloud',
+    domain: 'demo-project',
     privacy: 'normal',
     promote_state: 'none',
     status: 'active',

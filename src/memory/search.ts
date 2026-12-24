@@ -1104,7 +1104,7 @@ export function defineSearchTool(deps: SearchDeps) {
       domain: {
         type: 'array',
         items: { type: 'string' },
-        description: '按业务域收窄（可多选），如 lottery-cloud、backup-server。',
+        description: '按业务域收窄（可多选），如 demo-project、backup-server。',
       },
       time_range: {
         type: 'string',

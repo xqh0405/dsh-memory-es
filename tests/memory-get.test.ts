@@ -53,7 +53,7 @@ describe('getMemories', () => {
         content: '北单同步要逐位对拍赔率列',
         summary: '一句话摘要',
         memory_type: 'fact',
-        domain: 'lottery-cloud',
+        domain: 'demo-project',
         updated_at: '2026-10-01T00:00:00.000Z',
         status: 'active',
         origin: 'agent',

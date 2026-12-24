@@ -50,7 +50,7 @@ describe('scanSensitive', () => {
   })
 
   test('裸 PASS= 是测试通过计数，不判密码赋值（2026-10-29 回归）', () => {
-    // 实测把 3 条 lottery-cloud 复盘误判成敏感命中，正文里只有「PASS=8/14 项」这种测试计数
+    // 实测把 3 条 demo-project 复盘误判成敏感命中，正文里只有「PASS=8/14 项」这种测试计数
     for (const text of ['验证 PASS=17 项', 'Mockito PASS=8/14', '全部 PASS=8；1748 条待兑奖']) {
       assert.equal(
         scanSensitive(text).some((hit) => hit.kind === 'password_assignment'),
@@ -94,7 +94,7 @@ describe('scanSensitive', () => {
   test('SSH remote 的 user@host 不判邮箱（2026-12-07 误杀回归）', () => {
     // 实测两条项目克隆记录因 origin 是 ssh://git@ssh.xqh1314.com:2233 被判 email 而 blocked
     const sshCases = [
-      'origin=ssh://git@ssh.xqh1314.com:2233/lottery/lottery-cloud.git',
+      'origin=ssh://git@ssh.xqh1314.com:2233/lottery/demo-project.git',
       '子模块已从 ssh://git@ssh.xqh1314.com:2233/lottery/lottery-dependencies.git 拉取',
       'remote 用 git@github.com:qxh/dsh-memory-es.git 即可',
     ]
@@ -142,8 +142,8 @@ describe('stripPersonalContext', () => {
 describe('topicKey', () => {
   test('同 domain 且前 60 字相同 → 同 key；不同 domain → 不同 key', () => {
     const head = '北单中断开奖要同时写 win_price 与 win_price_practical，否则按 practical 统计的中奖会是 0，'
-    const a = topicKey('lottery-cloud', `${head}这条在 2026 年踩过`)
-    assert.equal(a, topicKey('lottery-cloud', `${head}这条在 2027 年也会踩`), '前 60 字相同 → 同 key')
+    const a = topicKey('demo-project', `${head}这条在 2026 年踩过`)
+    assert.equal(a, topicKey('demo-project', `${head}这条在 2027 年也会踩`), '前 60 字相同 → 同 key')
     assert.notEqual(a, topicKey('backup-server', `${head}这条在 2026 年踩过`), 'domain 不同 → key 不同')
   })
 
@@ -346,7 +346,7 @@ describe('classifyValue（环境配置不进团队库，2026-10-29）', () => {
   })
 
   test('提到本机路径但有踩坑结论 → 仍是 team_worthy（宁可多留）', () => {
-    const r = classifyValue('lottery-cloud 写操作在 workspace-write 沙箱下会被拒，根因是 git 需要写 .git/index，必须显式放开')
+    const r = classifyValue('demo-project 写操作在 workspace-write 沙箱下会被拒，根因是 git 需要写 .git/index，必须显式放开')
     assert.equal(r.verdict, 'team_worthy')
   })
 
